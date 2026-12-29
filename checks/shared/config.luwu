@@ -1,0 +1,89 @@
+--[=[
+    Where things are on this computer. Every default is next to this repository or in the user's home folder, and
+    `config.luwon` can set another path for each. Copy `config.example.luwon` to make one.
+]=]
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const vars = require("@std/env/vars")
+const output = require("@std/io/output")
+
+const Luwon = serialization.Luwon
+
+--- The user's home folder
+export HOME: string = vars.get("HOME") or ""
+
+--- This repository's folder
+export ROOT: string = (debug.info(1, "s")):match("(/.*)/checks/shared/[^/]*$") or fs.path.cwd()
+
+type Settings = { [string]: unknown }
+
+--- What the settings file at `path` sets. A file that can't be read is reported, and the defaults apply.
+const function read_settings(path: string): Settings
+    const text = fs.file.try_read(path) or return {}
+    const read, decoded = pcall(Luwon.decode, text)
+    if read and type(decoded) == "table" then
+        return decoded :: Settings -- allow(cast): Luwon decodes to an untyped value
+    end
+    output.ewriteln(`{path} can't be read, so its settings are ignored: {decoded}`)
+    return {}
+end
+
+--- Gives the path that the settings file has for a name, or the default. `~` is the home folder.
+export type Lookup = (name: string, default: string) -> string
+
+--- What looks up paths in the settings file at `file`
+export function settings(file: string): Lookup
+    const set_paths = read_settings(file)
+    return function(name: string, default: string): string
+        const set = set_paths[name]
+        const path = if type(set) == "string" then set else default
+        return if path:startswith("~/") then `{HOME}{path:sub(2)}` else path -- allow(byte-cut): `~` is one byte
+    end
+end
+
+const path_of = settings(vars.get("HOUSE_RULES_CONFIG") or `{ROOT}/config.luwon`)
+
+--- The folder that holds the user's repositories
+export REPOSITORIES: string = path_of("repositories", fs.path.parent(ROOT) or HOME)
+--- The Luwu checkout that has the `integration` branch
+export LUWU: string = path_of("luwu", `{REPOSITORIES}/luwu`)
+--- The folder with a worktree for each Luwu branch
+export LUWU_WORKTREES: string = path_of("luwu_worktrees", `{REPOSITORIES}/luwu-worktrees`)
+--- The checkout of the language server
+export LUWU_LSP: string = path_of("luwu_lsp", `{REPOSITORIES}/luwu-lsp`)
+--- The checkout of the Luwu website
+export WEBSITE: string = path_of("website", `{REPOSITORIES}/luwu-website`)
+--- The folder with the user's votes on wording, one folder for each copyreview review
+export REVIEWS: string = path_of("reviews", `{REPOSITORIES}/copyreview/reviews`)
+--- The folder for what can be made again
+export CACHE: string = path_of("cache", `{vars.get("XDG_CACHE_HOME") or `{HOME}/.cache`}`)
+
+--- `text` with nothing special in it for a string pattern
+export function escaped(text: string): string
+    return (text:gsub("%p", "%%%0"))
+end
+
+--- `path` relative to `folder`, or nil when it isn't inside
+export function inside(folder: string, path: string): string?
+    return nil if not path:startswith(`{folder}/`)
+    return path:sub(#folder + 2) -- allow(byte-cut): `folder` is what the path starts with
+end
+
+--- The Luwu checkout that holds `path`, or nil. Each worktree counts as a checkout.
+export function luwu_root(path: string): string?
+    return LUWU if inside(LUWU, path)
+
+    const name = (inside(LUWU_WORKTREES, path) or ""):match("^([^/]+)/") or return nil
+    return `{LUWU_WORKTREES}/{name}`
+end
+
+--- The website's `src` folder that holds the page at `path`, a worktree's included, and the page inside it. nil for other files.
+export function website_page(path: string): (string?, string?)
+    const place = inside(WEBSITE, path) or ""
+    const tree = place:match("^%.claude/worktrees/[^/]+/") or ""
+    const page = place:match(`^{escaped(tree)}src/(.+%.lu[aw]u)$`)
+    if page == nil then
+        return nil, nil
+    end
+    return `{WEBSITE}/{tree}src`, page
+end

@@ -1,0 +1,478 @@
+--!optimize 2
+-- allow-file(number-list): positions in a file, read once
+--!native
+--[=[
+    Finds the functions, structs, enums, traits, and impls in a Rust file for `copies.luwu` to compare. It reads tokens,
+    not a syntax tree. Code for tests and the insides of macros are left out.
+]=]
+-- allow-file(ascii): Rust names, brackets, and keywords are ASCII
+const shapes = require("./code_shapes")
+
+type Tokens = shapes.Tokens
+type Unit = shapes.Unit
+--- A set of names or tokens
+type Names = { [string]: true? }
+
+const KEYWORDS = shapes.word_set([[
+    as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub
+    ref return self Self static struct super trait true type union unsafe use where while
+    bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64
+]])
+
+--- The end of the string whose opening quote is at `from`. It can span lines.
+const function quoted_end(source: string, from: number): number
+    local position = from + 1
+    while true do
+        const at = string.find(source, "[\\\"]", position) or return #source
+        return at if string.byte(source, at) == 34
+
+        position = at + 2
+    end
+end
+
+--- The end of the raw string that starts at `from`, like `r#"..."#`, or nil when none does
+const function raw_end(source: string, from: number): number?
+    const _, opened, hashes = string.find(source, "^[bc]?r(#*)\"", from)
+    return nil if not opened or not hashes
+
+    const _, last = string.find(source, `"{hashes}`, opened + 1, true)
+    return last or #source
+end
+
+--- The end of the character or lifetime that starts with the `'` at `from`
+const function tick_end(source: string, from: number): number
+    const _, escaped = string.find(source, "^'\\.[^']*'", from)
+    return escaped if escaped
+
+    const _, character = string.find(source, "^'[^'\\][\128-\191]*'", from)
+    return character if character
+
+    const _, lifetime = string.find(source, "^'[%w_]+", from)
+    return lifetime or from
+end
+
+--- The end of the block comment that starts at `from`. Block comments nest.
+const function comment_end(source: string, from: number): number
+    local depth = 1
+    local position = from + 2
+    while depth > 0 do
+        const at = string.find(source, "[/*][/*]", position) or return #source
+        const pair = string.sub(source, at, at + 1)
+        if pair is "/*" | "*/" then
+            depth += if pair == "/*" then 1 else -1
+            position = at + 2
+        else
+            position = at + 1
+        end
+    end
+    return position - 1
+end
+
+--- The end of the token that starts at `position` with the byte `byte`
+const function token_end(source: string, position: number, byte: number): number
+    if shapes.starts_name(byte) then
+        const raw = if byte is 98 | 99 | 114 then raw_end(source, position) else nil
+        return raw if raw
+
+        const _, quote = string.find(source, "^[bc]\"", position)
+        return quoted_end(source, quote) if quote
+
+        const _, name = string.find(source, "^[%w_]+", position)
+        return name or position
+    end
+    if byte >= 48 and byte <= 57 then
+        const _, whole = string.find(source, "^[%w_]+", position)
+        const _, fraction = string.find(source, "^%.%d[%w_]*", (whole or position) + 1)
+        return fraction or whole or position
+    end
+    return quoted_end(source, position) if byte == 34
+    return tick_end(source, position) if byte == 39
+
+    const pair = string.sub(source, position, position + 1)
+    return if pair is "::" | "->" | "=>" then position + 1 else position
+end
+
+--- Splits Rust into tokens. Comments are left out.
+export function tokenize(source: string, first_line: number?): Tokens
+    const text: { string } = {}
+    const at: { number } = {}
+    const lines: { number } = {}
+    local count = 0
+    local line = first_line or 1
+    local position = 1
+    -- moves to the byte after `last` and counts the lines on the way
+    const function pass(last: number)
+        local from = position
+        while true do
+            const stop = string.find(source, "\n", from, true)
+            break if stop == nil or stop > last
+
+            line += 1
+            from = stop + 1
+        end
+        position = last + 1
+    end
+
+    while position <= #source do
+        const _, blank_end = string.find(source, "^%s+", position)
+        if blank_end then
+            pass(blank_end)
+            continue
+        end
+
+        const pair = string.sub(source, position, position + 1)
+        if pair == "//" then
+            position = string.find(source, "\n", position, true) or #source + 1
+            continue
+        end
+        if pair == "/*" then
+            pass(comment_end(source, position))
+            continue
+        end
+
+        const last = token_end(source, position, string.byte(source, position))
+        count += 1
+        text[count] = string.sub(source, position, last)
+        at[count] = position
+        lines[count] = line
+        pass(last)
+    end
+    return .{ text, at, line = lines }
+end
+
+const OPENERS = shapes.word_set("( [ {")
+
+--- The index of the bracket that closes the one at `open`
+const function closing(text: { string }, open: number): number
+    local depth = 0
+    for index = open, #text do
+        const token = text[index]
+        if token is "(" | "[" | "{" then
+            depth += 1
+        elseif token is ")" | "]" | "}" then
+            depth -= 1
+            if depth == 0 then
+                return index
+            end
+        end
+    end
+    return #text
+end
+
+--- The index after the token at `index`, or after the whole bracket when one opens there
+const function step(text: { string }, index: number): number
+    return if OPENERS[text[index]] then closing(text, index) + 1 else index + 1
+end
+
+--- The index after the `<...>` that starts at `index`, or `index`
+const function after_generics(text: { string }, index: number): number
+    return index if text[index] ~= "<"
+
+    local depth = 0
+    for each = index, #text do
+        const token = text[each]
+        if token == "<" then
+            depth += 1
+        elseif token == ">" then
+            depth -= 1
+            if depth == 0 then
+                return each + 1
+            end
+        end
+    end
+    return index + 1
+end
+
+--- The index of the `{` or `;` that ends the header starting at `index`
+const function header_end(text: { string }, index: number): number
+    local each = index
+    while each <= #text and not (text[each] is "{" | ";") do
+        each = step(text, each)
+    end
+    return each
+end
+
+const function is_name(token: string?): boolean
+    return token ~= nil and string.find(token, "^[%a_]") ~= nil and not KEYWORDS[token]
+end
+
+--- Whether `token` could be a variable. Types, variants, and constants start with a capital letter.
+const function is_variable(token: string?): boolean
+    return token ~= nil and string.find(token, "^[%l_][%w_]*$") ~= nil and not KEYWORDS[token]
+end
+
+--- Adds the variables that the pattern from `first` to `last` binds
+const function add_pattern(found: Names, text: { string }, first: number, last: number)
+    for index = first, last when is_variable(text[index]) do
+        const names_something_else = text[index + 1] is "(" | "::" | "!" | "{" or text[index - 1] is "::" | "."
+        if not names_something_else then
+            found[text[index]] = true
+        end
+    end
+end
+
+--- The index of the first of `stops` from `index` on that's outside any bracket, or `last`
+const function find_stop(text: { string }, index: number, last: number, stops: Names): number
+    local each = index
+    while each < last and not stops[text[each]] do
+        each = step(text, each)
+    end
+    return math.min(each, last)
+end
+
+const ENDS_LET = shapes.word_set("= : ; else")
+const ENDS_FOR = shapes.word_set("in")
+const BEFORE_CLOSURE = shapes.word_set("( , move = { => return")
+
+--- The first and last index of the pattern in front of the `=>` at `arrow`. A guard isn't part of it.
+const function arm_pattern(text: { string }, arrow: number, first: number): (number, number)
+    local depth = 0
+    local ends = arrow - 1
+    for index = arrow - 1, first, -1 do
+        const token = text[index]
+        -- the arm above can end in a block without a comma
+        const ends_block = token == "}" and depth == 0 and index < ends and is_name(text[index + 1])
+        const ends_arm = depth == 0 and token == ","
+        if ends_block or ends_arm then
+            return index + 1, ends
+        elseif token is ")" | "]" | "}" then
+            depth += 1
+        elseif OPENERS[token] then
+            depth -= 1
+            if depth < 0 then
+                return index + 1, ends
+            end
+        elseif depth == 0 and token == "if" then
+            ends = index - 1
+        end
+    end
+    return first, ends
+end
+
+--- The names declared from `first` to `last`: parameters, locals, and what closures and patterns bind
+const function local_names(text: { string }, first: number, last: number): Names
+    const found: Names = {}
+    const params_end = closing(text, first)
+    for index = first + 1, params_end when text[index + 1] == ":" and is_variable(text[index]) do
+        found[text[index]] = true
+    end
+    for index = params_end + 1, last do
+        const token = text[index]
+        if token == "let" then
+            add_pattern(found, text, index + 1, find_stop(text, index + 1, last, ENDS_LET) - 1)
+        elseif token == "for" and text[index + 1] ~= "<" then
+            add_pattern(found, text, index + 1, find_stop(text, index + 1, last, ENDS_FOR) - 1)
+        elseif token == "=>" then
+            const from, to = arm_pattern(text, index, params_end + 1)
+            add_pattern(found, text, from, to)
+        elseif token == "|" and BEFORE_CLOSURE[text[index - 1]] then
+            local close = index + 1
+            while close < last and text[close] ~= "|" do
+                close += 1
+            end
+            add_pattern(found, text, index + 1, close - 1)
+        end
+    end
+    return found
+end
+
+const function slice(text: { string }, first: number, last: number): { string }
+    return if last < first then {} else table.move(text, first, last, 1, {}) -- copies the tokens to a new list
+end
+
+--- The shape of the struct whose braces are at `open` and `close`, or nil when it has too few fields to compare. The list has the fields.
+const function struct_shape(tokens: Tokens, open: number, close: number): (shapes.Shape?, { shapes.Field })
+    const text = tokens.text
+    const fields: { shapes.Field } = {}
+    const names: { string } = {}
+    const types: { string } = {}
+    local index = open + 1
+    while index < close do
+        const token = text[index]
+        if token == "#" then
+            index = closing(text, index + 1) + 1
+        elseif is_name(token) and text[index + 1] == ":" then
+            local stop = index + 2
+            while stop < close and text[stop] ~= "," do
+                stop = if text[stop] == "<" then after_generics(text, stop) else step(text, stop)
+            end
+            table.insert(names, token)
+            table.insert(fields, {
+                name = token,
+                line = tokens.line[index],
+            })
+            table.insert(types, table.concat(slice(text, index + 2, stop - 1), " "))
+            index = stop + 1
+        else
+            index = step(text, index)
+        end
+    end
+    return (if #names >= 2 then shapes.of_record(names, types) else nil), fields
+end
+
+const COMMA = shapes.word_set(",")
+
+--- The shape of the enum whose braces are at `open` and `close`, or nil when it has too few variants to compare
+const function enum_shape(text: { string }, open: number, close: number): shapes.Shape?
+    const names: { string } = {}
+    local index = open + 1
+    while index < close do
+        const token = text[index]
+        if token == "#" then
+            index = closing(text, index + 1) + 1
+            continue
+        end
+        if is_name(token) then
+            table.insert(names, token)
+            index = find_stop(text, index, close, COMMA)
+        end
+        index += 1
+    end
+    return if #names >= 3 then shapes.of_names(names) else nil
+end
+
+--- The shape of a trait or impl whose braces are at `open` and `close`. Each function counts like a field.
+const function functions_shape(text: { string }, open: number, close: number): shapes.Shape?
+    const names: { string } = {}
+    const types: { string } = {}
+    local index = open + 1
+    while index < close do
+        if text[index] == "fn" and is_name(text[index + 1]) then
+            const params = after_generics(text, index + 2)
+            const stop = header_end(text, params)
+            table.insert(names, `{text[index + 1]}()`)
+            table.insert(types, table.concat(slice(text, params, stop - 1), " "))
+            index = stop
+        else
+            index = step(text, index)
+        end
+    end
+    return if #names >= 3 then shapes.of_record(names, types) else nil
+end
+
+--- The type that the `impl` at `index` is for, and whether it implements a trait
+const function impl_header(text: { string }, index: number, open: number): (string, boolean)
+    local name = ""
+    local has_trait = false
+    local each = after_generics(text, index + 1)
+    while each < open and text[each] ~= "where" do
+        const token = text[each]
+        if token == "for" then
+            has_trait = true
+        elseif is_name(token) then
+            name = token
+        end
+        each = if token == "<" then after_generics(text, each) else each + 1
+    end
+    return name, has_trait
+end
+
+--- Goes over the items of a file and gathers the units
+class Reader(
+    private const tokens: Tokens,
+    public const found: { Unit } = {}
+)
+    private function add(self, kind: shapes.Kind, name: string, first: number, last: number, shape: shapes.Shape?, fields: { shapes.Field }?)
+        return if shape == nil
+
+        const tokens = self.tokens
+        table.insert(self.found, {
+            kind = kind,
+            name = name,
+            line = tokens.line[first],
+            last_line = tokens.line[last],
+            from = tokens.at[first],
+            to = tokens.at[last],
+            shape = shape,
+            fields = fields,
+        })
+    end
+
+    --- Reads the item that starts at `first` and has its keyword at `index`. Gives the index of its last token.
+    private function item(self, first: number, index: number, owner: string, is_test: boolean): number
+        const text = self.tokens.text
+        const name = text[index + 1] or ""
+        const open = header_end(text, index)
+        return open if text[open] ~= "{"
+
+        const close = closing(text, open)
+        return close if is_test
+
+        match text[index]
+        case is "fn" then
+            const params = after_generics(text, index + 2)
+            return close if text[params] ~= "("
+
+            const locals = local_names(text, params, close)
+            const signature = slice(text, params + 1, open - 1)
+            const shape = shapes.of_function(signature, slice(text, open + 1, close - 1), .{
+                locals,
+                keywords = KEYWORDS,
+                skips_variants = true,
+            })
+            self:add("Function", owner .. name, first, close, shape)
+        case is "struct" then
+            self:add("Record", name, first, close, struct_shape(self.tokens, open, close))
+        case is "enum" then
+            self:add("Names", name, first, close, enum_shape(text, open, close))
+        case is "trait" then
+            self:add("Record", `trait {name}`, first, close, functions_shape(text, open, close))
+            self:items(open + 1, close - 1, `{name}::`)
+        case is "impl" then
+            const target, has_trait = impl_header(text, index, open)
+            -- an impl of a trait has the functions that the trait asks for
+            if not has_trait then
+                self:add("Record", `impl {target}`, first, close, functions_shape(text, open, close))
+            end
+            self:items(open + 1, close - 1, `{target}::`)
+        else
+            self:items(open + 1, close - 1, "")
+        end
+        return close
+    end
+
+    --- Reads the items from `from` to `to`. `owner` goes in front of their names.
+    public function items(self, from: number, to: number, owner: string)
+        const text = self.tokens.text
+        local first = from
+        local index = from
+        local is_test = false
+        while index <= to do
+            const token = text[index]
+            if token == "#" then
+                const open = if text[index + 1] == "!" then index + 2 else index + 1
+                const close = closing(text, open)
+                for each = open, close when text[each] == "test" and text[each - 2] ~= "not" do
+                    is_test = true
+                end
+                index = close + 1
+                first = index
+                continue
+            end
+
+            const before = text[index - 1]
+            const starts_item =
+                token is "fn" | "struct" | "enum" | "trait" | "mod"
+                or (token == "impl" and (index == first or before is "unsafe" | "default"))
+                or (token == "extern" and text[index + 2] == "{")
+            if starts_item then
+                index = self:item(first, index, owner, is_test)
+            elseif OPENERS[token] then
+                index = closing(text, index)
+            end
+            if text[index] is ";" | "}" then
+                first = index + 1
+                is_test = false
+            end
+            index += 1
+        end
+    end
+end
+
+--- Every function with a body, struct, enum, trait, and impl in `source`. `first_line` is the number of its first line.
+export function find(source: string, first_line: number?): { Unit }
+    const tokens = tokenize(source, first_line)
+    const reader = Reader(tokens)
+    reader:items(1, #tokens.text, "")
+    return reader.found
+end

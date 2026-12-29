@@ -1,0 +1,283 @@
+--[=[
+    Two rules about Luwu's C++ that need more than the edited lines. `repeated-message` finds an error message that the
+    project already has. `crowded-struct` finds a field added to a class or struct that has too many. Neither refuses an
+    edit. The stop hook checks each finding again and shows what's left.
+]=]
+const fs = require("@std/fs")
+const copies = require("@checks/copies/copies")
+const cpp_lint = require("./cpp_lint")
+const cpp_messages = require("./cpp_messages")
+const cpp_units = require("@checks/copies/cpp_units")
+const advice = require("@checks/shared/advice")
+const projects = require("@checks/copies/projects")
+const shapes = require("@checks/copies/code_shapes")
+const .{ Source } = require("./cpp_source")
+
+type Written = advice.Written
+type Change = copies.Change
+type Lines = { string }
+
+--- The names of the rules
+export type Rule = "repeated-message" | "crowded-struct"
+
+--- A class or struct with this many fields gets no more without a remark. About one in fifty in Luwu has as many.
+export CROWDED = 20
+
+--- The most places named for one message
+const MAX_PLACES = 6
+--- How many lines around a search hit are read to see which call the text is in
+const LINES_ABOVE = 12
+const LINES_BELOW = 6
+
+--- What the rules know about the rest of the project
+export type Project = {
+    --- the lines that have some text
+    lines_with: (path: string, text: string) -> { projects.Hit },
+    read: (path: string) -> string?,
+}
+
+const CHECKOUT: Project = {
+    lines_with = projects.lines_with,
+    read = function(path: string): string?
+        return (fs.file.try_read(path))
+    end,
+}
+
+--- Whether these rules read the file at `path`
+export function is_checked(path: string): boolean
+    return cpp_lint.is_checked(path) and projects.is_compared(path)
+end
+
+--- How many times `source` has each message
+const function message_counts(source: string): { [string]: number? }
+    return {
+        for _, message in cpp_messages.find(source)
+        give [cpp_messages.key_of(message.text)] += 1
+    }
+end
+
+--- The lines around line `number` that have a message with the key `key`. A search hit can be in the middle of a call.
+const function lines_near(lines: Lines, number: number, key: string): { number }
+    const first = math.max(1, number - LINES_ABOVE)
+    const around = table.concat(lines, "\n", first, math.min(#lines, number + LINES_BELOW))
+    return {
+        for _, message in cpp_messages.find(around, first)
+        when cpp_messages.key_of(message.text) == key
+        give message.line
+    }
+end
+
+--- The lines of the project that have the message `text`
+const function places_of(path: string, text: string, project: Project): { projects.Hit }
+    const key = cpp_messages.key_of(text)
+    const contents: { [string]: Lines? } = {}
+    const seen: { [string]: true? } = {}
+    const found: { projects.Hit } = {}
+    for _, hit in project.lines_with(path, cpp_messages.search_text(text)) do
+        const lines = contents[hit.path] or (project.read(hit.path) or ""):split("\n")
+        contents[hit.path] = lines
+        for _, line in lines_near(lines, hit.line, key) do
+            const place = `{hit.path}:{line}`
+            continue if seen[place]
+
+            seen[place] = true
+            table.insert(found, {
+                path = hit.path,
+                line = line,
+            })
+        end
+    end
+    table.sort(found, function(a: projects.Hit, b: projects.Hit): boolean
+        return if a.path == b.path then a.line < b.line else a.path < b.path
+    end)
+    return found
+end
+
+--- Whether a comment by one of `numbers` in `content` accepts `rule`
+const function is_accepted(path: string, content: string, numbers: { number }, rule: Rule): boolean
+    const source = Source(path, "", content:split("\n"), {})
+    for _, number in numbers do
+        return true if cpp_lint.is_accepted(source, number, rule)
+    end
+    return false
+end
+
+--- What to say about the message `text` in the file at `path`, or nil when the project has it once
+const function repeated_message(path: string, text: string, project: Project): string?
+    const places = places_of(path, text, project)
+    const here = { for _, place in places when place.path == path give place.line }
+    return nil if #places < 2 or #here == 0
+    return nil if is_accepted(path, project.read(path) or "", here, "repeated-message")
+
+    const library = copies.library_of(path)
+    const nearby = { for _, place in places when copies.library_of(place.path) == library give place }
+    const shares_library = #nearby >= 2
+    const named = if shares_library then nearby else places
+    const listed = {
+        for index, place in named
+        when index <= MAX_PLACES
+        give `{place.path}:{place.line}`
+    }
+    const more = if #named > MAX_PLACES then ` and {#named - MAX_PLACES} more` else ""
+    const advice = if shares_library then
+        "Write one helper that checks or raises it, and call that from each place."
+    else
+        "Put the text in one constant in a Common header that both libraries use."
+    return `[repeated-message] "{text}" is written {#named} times: {table.concat(listed, ", ")}{more}. {advice}`
+end
+
+--- The messages that a change adds, each once
+const function new_messages(change: Change): { string }
+    const before, after = copies.changed_parts(change.old, change.new, true)
+    const left = message_counts(before.text)
+    const found: { string } = {}
+    for _, message in cpp_messages.find(after.text) do
+        const key = cpp_messages.key_of(message.text)
+        const count = left[key] or 0
+        left[key] = count - 1
+        if count == 0 then
+            table.insert(found, message.text)
+        end
+    end
+    return found
+end
+
+--- The classes in `source` that have fields, by name
+const function classes_in(source: string, first_line: number?): { [string]: copies.Unit? }
+    return {
+        for _, unit in cpp_units.find(source, first_line)
+        when unit.kind == "Record"
+        give [unit.name] = unit
+    }
+end
+
+const function has_field(fields: { shapes.Field }, name: string): boolean
+    for _, field in fields when field.name == name do
+        return true
+    end
+    return false
+end
+
+--- A crowded class and the fields a change added to it
+type Growth = {
+    name: string,
+    --- how many fields it had
+    had: number,
+    fields: { string },
+}
+
+--- The crowded classes that a change adds fields to. A class that's new in this file could have been moved.
+const function growths(change: Change): { Growth }
+    const before, after = copies.changed_parts(change.old, change.new, true)
+    const old = classes_in(before.text)
+    return {
+        for name, unit in classes_in(after.text)
+        when const was = old[name]
+        when unit
+        when const fields = unit.fields or {}
+        when const old_fields = was.fields or {}
+        when #fields > #old_fields and #fields > CROWDED
+        give .{
+            name,
+            had = #old_fields,
+            fields = { for _, field in fields when not has_field(old_fields, field.name) give field.name },
+        }
+    }
+end
+
+--- What a note about `growth` holds for `still_grown` to read
+const function growth_text(growth: Growth): string
+    return `{growth.name} {growth.had} {table.concat(growth.fields, " ")}`
+end
+
+const function growth_from(text: string): Growth?
+    const name, had, fields = text:match("^(%S+) (%d+) (.*)$")
+    return nil if not name or not had or not fields
+    return .{ name, had = tonumber(had) or 0, fields = fields:split(" ") }
+end
+
+--- What to say about the class that `growth` is about, or nil when it has no more fields than before
+const function still_grown(path: string, content: string, growth: Growth): string?
+    const unit = classes_in(content)[growth.name] or return nil
+    const fields = unit.fields or {}
+    return nil if #fields <= growth.had or #fields <= CROWDED
+
+    const added = {
+        for _, field in fields
+        when table.find(growth.fields, field.name)
+        when not is_accepted(path, content, { field.line }, "crowded-struct")
+        give field.name
+    }
+    return nil if #added == 0
+
+    return `[crowded-struct] {path}:{unit.line} "{growth.name}" has {#fields} fields with the new {table.concat(added, ", ")}. `
+        .. "Group the fields that are set and read together, old ones included, in a struct named for what they do. "
+        .. "If they don't belong with any other field, say so in an allow(crowded-struct) comment on the new field."
+end
+
+--- What a change that takes the file at `path` from `old` to `new` adds, for the stop hook. A failure adds nothing.
+export function notes(change: Change, project: Project?): { Written }
+    const known = project or CHECKOUT
+    const path = change.path
+    const ran, found = pcall(function(): { Written }
+        const messages: { Written } = {
+            for _, text in new_messages(change)
+            when repeated_message(path, text, known)
+            give {
+                path = path,
+                text = text,
+                rule = "repeated-message",
+            }
+        }
+        const grown: { Written } = {
+            for _, growth in growths(change)
+            when still_grown(path, change.new, growth)
+            give {
+                path = path,
+                text = growth_text(growth),
+                rule = "crowded-struct",
+            }
+        }
+        return table.move(grown, 1, #grown, #messages + 1, messages) -- appends the crowded structs
+    end)
+    return if ran and type(found) == "table" then found else {}
+end
+
+--- Joins the notes about each class. The first one says how many fields the class had before the agent's work.
+const function joined_growths(written: { Written }): { Growth }
+    const by_name: { [string]: Growth? } = {}
+    const all: { Growth } = {}
+    for _, entry in written when entry.rule == "crowded-struct" do
+        const growth = growth_from(entry.text) or continue
+        const key = `{entry.path}\n{growth.name}`
+        const known = by_name[key]
+        if known == nil then
+            by_name[key] = growth
+            table.insert(all, growth)
+            continue
+        end
+        table.move(growth.fields, 1, #growth.fields, #known.fields + 1, known.fields) -- appends the later fields
+    end
+    return all
+end
+
+--- What's still wrong with what `written` notes about the file at `path`
+export function remaining(path: string, written: { Written }, project: Project?): { string }
+    const known = project or CHECKOUT
+    const content = known.read(path) or return {}
+    const seen: { [string]: true? } = {}
+    const found: { string } = {}
+    for _, entry in written when entry.rule == "repeated-message" do
+        const key = cpp_messages.key_of(entry.text)
+        continue if seen[key]
+
+        seen[key] = true
+        if const problem = repeated_message(path, entry.text, known) then
+            table.insert(found, problem)
+        end
+    end
+    for _, growth in joined_growths(written) when const problem = still_grown(path, content, growth) do
+        table.insert(found, problem)
+    end
+    return found
+end

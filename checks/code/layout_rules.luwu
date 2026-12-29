@@ -1,0 +1,117 @@
+--[=[
+    The code rules about layout, for want of a Luwu formatter. `code_rules.luwu` adds them to its list.
+]=]
+const .{ CodeRule } = require("./code_rule")
+
+--- Whether `node` is inside a backtick string. Such a string can't be broken over lines.
+const function is_interpolated(node: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        return true if ancestor is ast.InterpString
+    end
+    return false
+end
+
+--- Whether `node` is the call a longer chain is made on
+const function is_inner_link(node: ast.MethodCall): boolean
+    const holder = node:parent()
+    return holder is ast.MethodCall and holder.object == node
+end
+
+--- Whether a line break comes before the `:method(...)` of `call`
+const function starts_a_line(call: ast.MethodCall): boolean
+    const written = call:original()
+    const object = call.object:original()
+    const after_object = written:sub(#object + 1)
+    return after_object:match("^%s*\n") ~= nil
+end
+
+--- Whether `node` is a chain of two or more method calls with one that doesn't begin a line
+const function is_crowded_chain(node: ast.MethodCall): boolean
+    return false if is_inner_link(node) or not (node.object is ast.MethodCall)
+
+    local call: ast.Expr = node
+    while call is ast.MethodCall do
+        return true if not starts_a_line(call)
+
+        call = call.object
+    end
+    return false
+end
+
+const function crowded_chains(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.MethodCall)
+        when is_crowded_chain(node)
+        when not is_interpolated(node)
+        give node
+    }
+end
+
+const function crowded_whens(doc: ast.Document): { ast.Node }
+    const lines: { [number]: true? } = {}
+    const found: { ast.Node } = {}
+    for node in doc:query(ast.Condition)
+        when node.iswhen
+    do
+        const from = node:location()
+        if lines[from.line] then
+            table.insert(found, node)
+        end
+        lines[from.line] = true
+    end
+    return found
+end
+
+--- Whether `entry` is written `name = value`
+const function is_named(entry: ast.TableEntry): boolean
+    return entry is ast.TableProperty and entry.syntax == "name"
+end
+
+--- Whether two named fields of the record `node` share a line
+const function is_crowded_record(node: ast.Table): boolean
+    const source = node:source()
+    return false if source:startswith(".{")
+
+    const lines: { [number]: true? } = {}
+    for _, entry in node.items
+        when is_named(entry)
+    do
+        const from = entry:location()
+        return true if lines[from.line]
+
+        lines[from.line] = true
+    end
+    return false
+end
+
+const function crowded_records(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Table)
+        when is_crowded_record(node)
+        when not is_interpolated(node)
+        give node
+    }
+end
+
+--- The rules about where lines break
+export RULES: { CodeRule } = {
+    CodeRule {
+        name = "one-line-chain",
+        instruction = "a chain of two or more method calls puts each call on a separate line, the first included",
+        example = "local s = (\"a\"):rep(2):len()",
+        finds = crowded_chains,
+    },
+    CodeRule {
+        name = "one-when-per-line",
+        instruction = "put each `when` on a separate line",
+        example = "for _, x in {} when x when x > 1 do\n    print(x)\nend",
+        finds = crowded_whens,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "one-field-per-line",
+        instruction = "a record literal puts each field on a separate line",
+        example = "local t = { a = 1, b = 2 }",
+        finds = crowded_records,
+    },
+}

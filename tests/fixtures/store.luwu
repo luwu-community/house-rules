@@ -1,0 +1,8 @@
+--- A record that a module beside this one decodes
+export type Box = { size: number }
+
+--- Grows the box
+export function grow(_box: Box) end
+
+--- Shrinks the box
+export function shrink(_box: Box) end

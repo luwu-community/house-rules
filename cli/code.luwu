@@ -1,0 +1,70 @@
+--[=[
+    `seal cli/code.luwu <file or folder>...` checks Luau and Luwu files against the code rules, and Luwu's
+    C++ against the C++ rules. It prints each finding and exits 1 when there's one.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const process = require("@std/process")
+const code_lint = require("@checks/code/code_lint")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+
+const function is_luwu(path: string): boolean
+    return path:endswith(".luwu") or path:endswith(".luau")
+end
+
+--- `path` from the root folder. The C++ rules only read files in a Luwu checkout.
+const function absolute(path: string): string
+    return if path:startswith("/") then path else fs.path.normalize(`{fs.path.cwd()}/{path}`)
+end
+
+const function is_source(path: string): boolean
+    return is_luwu(path) or cpp_lint.is_checked(absolute(path))
+end
+
+--- Whether `path` is in a folder of code nobody here wrote
+const function is_vendored(path: string): boolean
+    return path:contains("/.seal/") or path:contains("/node_modules/") or path:contains("/build/") or path:contains("/build-")
+end
+
+--- The source files that `path` names: itself, or those under it
+const function sources(path: string): { string }
+    return { path } if fs.file.try_read(path) ~= nil
+
+    return {
+        for _, entry in fs.listdir(path, true)
+        when is_source(entry) and not is_vendored(entry)
+        give entry
+    }
+end
+
+--- Prints what breaks a rule in the C++ file at `path` holding `content`, and gives the number of findings
+const function report_cpp(path: string, content: string): number
+    const found = cpp_lint.added(absolute(path), "", content)
+    for _, finding in found do
+        print(`{path}:{finding.line} {finding:text()}`)
+    end
+    return #found
+end
+
+--- Prints what breaks a rule in the file at `path`, and gives the number of findings
+const function report(path: string): number
+    const content = fs.file.try_read(path) or return 0
+    return report_cpp(path, content) if not is_luwu(path)
+
+    const found = code_lint.findings(content, path:endswith(".luwu"), path)
+    for _, finding in found do
+        print(`{path}:{finding.line} {finding.text} {finding.instruction}`)
+    end
+    return #found
+end
+
+local total = 0
+for index = 1, #env.args do
+    for _, path in sources(env.args[index]) do
+        total += report(path)
+    end
+end
+if total > 0 then
+    print(`{code_lint.HOW_TO_ALLOW}\n{cpp_lint.HOW_TO_ALLOW}`)
+    process.exit(1)
+end

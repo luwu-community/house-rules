@@ -1,0 +1,440 @@
+--[=[
+    Decides whether code that resembles new code was there before the work being checked. Code from the same diff
+    doesn't count, and code from the same branch only when an earlier commit has the same code. Code that the work deletes
+    doesn't count either. Luwu is compared with its `integration` checkout to
+    find the code of every other branch too.
+]=]
+-- allow-file(ascii): paths and git output, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const str = require("@std/str")
+const config = require("@checks/shared/config")
+const copies = require("./copies")
+const languages = require("./languages")
+const unit_index = require("./unit_index")
+
+type Unit = copies.Unit
+type Match = copies.Match
+
+--- The checkout of the `integration` branch. Every other branch is merged into it.
+export INTEGRATION = config.LUWU
+
+--- What a file has
+type Units = { Unit }
+
+--- Two versions of a unit with the same name are this alike, and a renamed one has to be closer
+const SAME_NAMED = 0.5
+const RENAMED = 0.7
+
+--- What git prints for `args` in the checkout at `root`, or nil when it fails
+export function git(root: string, ...: string): string?
+    const ran = process.run({
+        program = "git",
+        args = { "-C", root, ... },
+    })
+    return if ran.ok then ran.stdout else nil
+end
+
+--- The lines git prints for `args`, or none when it fails
+export function git_lines(root: string, ...: string): { string }
+    const printed = git(root, ...) or return {}
+    return { for _, line in str.splitlines(printed) when line ~= "" give line }
+end
+
+--- The commit that `name` and `HEAD` last had in common, or nil
+const function common_commit(root: string, name: string): string?
+    const commit = git(root, "merge-base", "HEAD", name) or return nil
+    return commit:trim()
+end
+
+--- The file with the pipeline's notes about a Luwu branch
+export function branch_file(branch: string): string
+    return `{INTEGRATION}/pipeline.ignore.d/branches/{branch}.luwon`
+end
+
+--- What the pipeline notes about a Luwu branch: the ones it builds on, and whether it has all of `integration`
+export function branches_under(branch: string): { string }
+    const notation = fs.file.try_read(branch_file(branch)) or return { "master" }
+    return { "integration" } if notation:find("\n%s+tail = true") ~= nil
+
+    const merged = notation:match("\n%s+merges = (%b{})%s*,%s*\n") or ""
+    const names = {
+        for name in merged:gmatch("\"([^\"]+)\"")
+        give name
+    }
+    table.insert(names, notation:match("\n%s+on = \"([^\"]+)\"") or "master")
+    return names
+end
+
+--- Reads units out of git. One run of a hook asks for a few files at most.
+export class History
+    private const root: string
+    --- the commits that the work started from. Empty in a repository without a commit.
+    private const bases: { string }
+    --- the units of each blob read so far
+    private const read: { [string]: Units? } = {}
+
+    public function __init(self, root: string, bases: { string })
+        self.root = root
+        self.bases = bases
+    end
+
+    --- The units that the file at `path` had in `commit`
+    private function units(self, commit: string, path: string): { Unit }
+        -- many branches have the same version of a file
+        const blob = (git(self.root, "rev-parse", "-q", "--verify", `{commit}:{path}`) or ""):trim()
+        return {} if blob == ""
+
+        const known = self.read[blob]
+        return known if known
+
+        const source = git(self.root, "cat-file", "blob", blob) or ""
+        const language = languages.of(path)
+        const found = if language then languages.READERS[language](source) else {}
+        self.read[blob] = found
+        return found
+    end
+
+    --- Whether the file at `path` had a version of `unit` in `commit`
+    public function has(self, commit: string, path: string, unit: Unit): boolean
+        return find_version(self:units(commit, path), unit) ~= nil
+    end
+
+    --- Whether the file at `path` had something of the same kind and name as `place` in `commit`
+    public function names(self, commit: string, path: string, place: unit_index.Place): boolean
+        for _, unit in self:units(commit, path) when unit.kind == place.kind and unit.name == place.name do
+            return true
+        end
+        return false
+    end
+
+    --- Whether the file at `path` had the same code as `unit` under the same name in `commit`
+    public function holds(self, commit: string, path: string, unit: Unit): boolean
+        for _, other in self:units(commit, path) when other.name == unit.name and copies.is_same_code(other, unit) do
+            return true
+        end
+        return false
+    end
+
+    --- The commit before the one that added `unit` to the file at `path`, or `HEAD` when it isn't committed
+    public function before(self, path: string, unit: Unit): string
+        return "HEAD" if not self:holds("HEAD", path, unit)
+
+        const args = { "log", "--first-parent", "--format=%H", "HEAD" }
+        for _, base in self.bases do
+            table.insert(args, `^{base}`)
+        end
+        table.insert(args, "--")
+        table.insert(args, path)
+        const commits = git_lines(self.root, table.unpack(args))
+        -- the commits run from new to old. The ones up to `low` have the unit.
+        local low, high = 1, #commits
+        while low < high do
+            const middle = (low + high + 1) // 2
+            if self:holds(commits[middle], path, unit) then
+                low = middle
+            else
+                high = middle - 1
+            end
+        end
+        return if #commits == 0 then "HEAD" else `{commits[low]}^`
+    end
+
+    --- The text of the file at `path` in each commit that the work started from
+    public function older_texts(self, path: string): { string }
+        return {
+            for _, base in self.bases
+            when const text = git(self.root, "cat-file", "blob", `{base}:{path}`)
+            give text
+        }
+    end
+
+    --- The files that differ from the ones the work started from, new ones included
+    public function changed_files(self): { string }
+        const seen: { [string]: number? } = {}
+        for _, base in self.bases do
+            for _, path in git_lines(self.root, "diff", "--name-only", "--diff-filter=d", base) do
+                seen[path] = (seen[path] or 0) + 1
+            end
+        end
+        const found = { for path, times in seen when times == #self.bases give path }
+        for _, path in git_lines(self.root, "ls-files", "--others", "--exclude-standard") do
+            table.insert(found, path)
+        end
+        table.sort(found)
+        return found
+    end
+
+    --- Whether a file at one of `paths` had a version of `unit` before the work started
+    public function had(self, paths: { string }, unit: Unit): boolean
+        for _, base in self.bases do
+            for _, path in paths when self:has(base, path, unit) do
+                return true
+            end
+        end
+        return false
+    end
+
+    --- Whether git has no older version of the file at `path` to look at: nothing is committed, or it's ignored
+    public function is_blind_to(self, path: string): boolean
+        return #self.bases == 0 or git(self.root, "check-ignore", "-q", path) ~= nil
+    end
+end
+
+--- How sure it is that `other` is a version of `unit`, or nil when it isn't one
+const function version_of(unit: Unit, other: Unit): number?
+    return nil if other.kind ~= unit.kind
+
+    const same = copies.sameness(unit.shape, other.shape)
+    return same + 1 if other.name == unit.name and (same >= SAME_NAMED or unit.shape.count == 0)
+    return if same >= RENAMED then same else nil
+end
+
+--- The unit in `units` that's most likely a version of `unit`, or nil
+function find_version(units: { Unit }, unit: Unit): Unit?
+    local best: Unit? = nil
+    local best_score = 0
+    for _, other in units do
+        const score = version_of(unit, other) or continue
+        if score > best_score then
+            best = other
+            best_score = score
+        end
+    end
+    return best
+end
+
+--- The files that the branch in the checkout at `root` changed after `integration` last merged it, new ones included
+export function ahead_of_integration(root: string): { string }
+    return {
+        for _, path in git_lines(root, "diff", "--name-only", "--diff-filter=d", "--merge-base", "integration", "HEAD")
+        give `{root}/{path}`
+    }
+end
+
+--- `path` without the folder `root` in front
+export function inside(root: string, path: string): string
+    -- allow(byte-cut): the cut is at the end of an exact match
+    return if path:startswith(`{root}/`) then path:sub(#root + 2) else path
+end
+
+--- The text that the file at `path` in the checkout at `root` had at the last commit, or nil when it had none
+export function last_committed(root: string, path: string): string?
+    return git(root, "show", `HEAD:{inside(root, path)}`)
+end
+
+--- The history of a checkout that's compared with itself. The work being checked starts from `base`.
+export function history_since(root: string, base: string): History
+    return History(root, if git(root, "rev-parse", "-q", "--verify", base) then { base } else {})
+end
+
+--- The history of a Luwu worktree. Its branch starts from the ones it builds on.
+export function branch_history(root: string): History
+    const name = (git(root, "branch", "--show-current") or ""):trim()
+    return History(root, {
+        for _, below in branches_under(name)
+        when const commit = common_commit(root, below)
+        give commit
+    })
+end
+
+--- For a checkout that's compared with itself: `near` when it was there before the work being checked, or nil
+export function committed(root: string, history: History, near: Match): Match?
+    const path = inside(root, near.path)
+    const is_older = history:is_blind_to(path) or history:had({ path }, near.unit)
+    return if is_older then near else nil
+end
+
+const function place_of(near: Match): unit_index.Place
+    const unit = near.unit
+    return {
+        path = near.path,
+        kind = unit.kind,
+        name = unit.name,
+        line = unit.line,
+        last_line = unit.last_line,
+    }
+end
+
+--- How many of a unit's first lines are searched for one that other code is unlikely to have
+const FIRST_LINES = 12
+
+--- The longest of a unit's first lines
+const function telling_line(near: unit_index.Place): string
+    const lines = (fs.file.try_read(near.path) or ""):split("\n")
+    local longest = ""
+    for number = near.line, math.min(near.last_line, near.line + FIRST_LINES) do
+        const code = (lines[number] or ""):trim()
+        if #code > #longest then
+            longest = code
+        end
+    end
+    return longest
+end
+
+--- The patch between branches that adds the line `code`, or nil
+const function glue_patch(code: string): string?
+    const folder = `{INTEGRATION}/pipeline.ignore.d/glue`
+    const found = process.run({
+        program = "grep",
+        args = { "-rlF", "-e", code, folder },
+    })
+    return found.stdout:match("([^/\n]+%.patch)\n")
+end
+
+--- A Luwu branch in a worktree, compared with `integration`
+export class BranchOrigins
+    private const root: string
+    private const name: string
+    private const history: History
+    --- the commits with what the branch has had: its last one, and the one that `integration` has
+    private const past: { string }
+    --- the units in the worktree
+    private const open: () -> unit_index.Index
+
+    public function __init(self, root: string, open: () -> unit_index.Index)
+        self.root = root
+        self.name = (git(root, "branch", "--show-current") or ""):trim()
+        self.open = open
+        self.history = branch_history(root)
+        self.past = { "HEAD", common_commit(root, "integration") or "HEAD" }
+    end
+
+    --- The version of `near` in the worktree, or nil. The code being checked isn't searched.
+    private function here(self, near: Match, around: copies.Around): Match?
+        const elsewhere = { for _, found in self.open():candidates(near.unit, around.hole) give found }
+        for _, unit in around.kept do
+            table.insert(elsewhere, .{ path = around.hole.path, unit, alike = 1 })
+        end
+
+        const at_home = `{self.root}/{inside(INTEGRATION, near.path)}`
+        local best: unit_index.Indexed? = nil
+        local best_score = 0
+        for _, found in elsewhere do
+            const score = version_of(near.unit, found.unit) or continue
+            const with_place = if found.path == at_home then score + 1 else score
+            if with_place > best_score then
+                best = found
+                best_score = with_place
+            end
+        end
+        return nil if best == nil
+        return {
+            relation = near.relation,
+            path = best.path,
+            unit = best.unit,
+            how = near.how,
+        }
+    end
+
+    --- Where this branch has the same code as `unit` in a commit before the one that added `unit`, or nil
+    private function earlier(self, near: Match, around: copies.Around, unit: Unit): Match?
+        return nil if near.relation ~= "Copy" or not copies.is_same_code(near.unit, unit)
+
+        const same = copies.same_code(self.open():same(unit, around.hole), unit, around)
+        return nil if #same == 0
+
+        const history = self.history
+        const before = history:before(inside(self.root, around.hole.path), unit)
+        for _, found in same when history:holds(before, inside(self.root, found.path), found.unit) do
+            return {
+                relation = near.relation,
+                path = found.path,
+                unit = found.unit,
+                how = near.how,
+            }
+        end
+        return nil
+    end
+
+    --- The branches in the pipeline that have the line `code` in the file at `path`
+    private function holders(self, code: string, path: string): { [string]: true? }
+        return {} if code == ""
+
+        const args: { string } = { "grep", "-lF", "-e", code }
+        for _, name in git_lines(self.root, "for-each-ref", "--format=%(refname:short)", "refs/heads") do
+            const is_known = fs.path.exists(branch_file(name))
+            if is_known and name ~= self.name then
+                table.insert(args, name)
+            end
+        end
+        table.insert(args, "--")
+        table.insert(args, path)
+        const found = git(self.root, table.unpack(args)) or ""
+        return {
+            for name in found:gmatch("([^:\n]+):[^\n]+")
+            give [name] = true
+        }
+    end
+
+    --- The lowest branch that has `near` in the file at `path`, the glue patch that adds it, or nil
+    public function owner(self, near: unit_index.Place, path: string): string?
+        const code = telling_line(near)
+        const holders = self:holders(code, path)
+        local last: string? = nil
+        for name, _ in holders do
+            const under = branches_under(name)
+            if table.find(under, "integration") then
+                -- this branch has everything, and another one with the code is a better answer
+                last = name
+                continue
+            end
+            local is_lowest = true
+            for _, below in under do
+                is_lowest = is_lowest and not holders[below]
+            end
+            if is_lowest and self.history:names(name, path, near) then
+                return name
+            end
+        end
+        return glue_patch(code) or last
+    end
+
+    --- Whether the file at `path` had `place` on this branch and doesn't now
+    public function dropped(self, place: unit_index.Place, path: string): boolean
+        for _, commit in self.past when self.history:names(commit, path, place) do
+            return true
+        end
+        return false
+    end
+
+    --[=[
+        `near` with the place to find it from this branch. It's nil when this branch deleted it, or when this branch added
+        it and no earlier commit has the same code as `unit`.
+    ]=]
+    public function origin(self, near: Match, around: copies.Around, unit: Unit): Match?
+        if near.path:startswith(`{self.root}/`) then
+            const is_older = self.history:had({ inside(self.root, near.path) }, near.unit)
+            return if is_older then near else self:earlier(near, around, unit)
+        end
+
+        const path = inside(INTEGRATION, near.path)
+        const here = self:here(near, around)
+        const paths = { path }
+        if here and inside(self.root, here.path) ~= path then
+            table.insert(paths, inside(self.root, here.path))
+        end
+        return here if self.history:had(paths, near.unit)
+
+        return near if self.history:is_blind_to(path)
+
+        local is_own = here ~= nil
+        for _, commit in self.past do
+            is_own = is_own or self.history:has(commit, path, near.unit)
+        end
+        return self:earlier(near, around, unit) if is_own
+
+        const owner = self:owner(place_of(near), path)
+        -- code in the same file that no branch has now is what this branch had before its commits were rewritten
+        const is_older_self = owner == nil and around.hole.path == `{self.root}/{path}`
+        return nil if is_older_self
+
+        return {
+            relation = near.relation,
+            path = near.path,
+            unit = near.unit,
+            how = near.how,
+            branch = owner or "integration",
+        }
+    end
+end

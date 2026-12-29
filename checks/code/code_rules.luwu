@@ -1,0 +1,423 @@
+--[=[
+    Every code rule. To add one, add a `CodeRule` here with an `example` that breaks it.
+]=]
+const .{ CodeRule } = require("./code_rule")
+const collected = require("./collected")
+const receivers = require("./receivers")
+const style_rules = require("./style_rules")
+const layout_rules = require("./layout_rules")
+
+--- A guard longer than this reads better as an `if` statement
+const GUARD_COLUMNS = 100
+--- The first node under `node` that `rule` finds
+const function first_inside<T>(node: ast.Node, rule: ast.Rule<T>): T?
+    const found = node:query(rule)
+    return found:next()
+end
+
+--- Whether `rule` finds anything under `node`
+const function holds<T>(node: ast.Node, rule: ast.Rule<T>): boolean
+    return first_inside(node, rule) ~= nil
+end
+
+--- Whether `call` calls a function whose name ends in `decode`
+const function is_decode(call: ast.Call): boolean
+    const callee = call.callee:source()
+    return callee:endswith("decode")
+end
+
+--- Whether `value` is `x or {}` or `x or ""`
+const function falls_back_to_empty(value: ast.Expr): boolean
+    return falls_back_to_empty(value.expr) if value is ast.Group
+    return false if not (value is ast.Binary)
+    return false if value.op ~= "or"
+
+    return value.right:source() is "{}" | "\"\""
+end
+
+--- The values that `for` loops and comprehensions go over with an empty fallback, like `x or {}`
+const function empty_fallbacks(doc: ast.Document): { ast.Node }
+    return {
+        for header in doc:query(ast.ForIn)
+        for _, value in header.values
+        when falls_back_to_empty(value)
+        give value
+    }
+end
+
+--- A run of this many lines with no blank one hides whatever is in the middle of it
+const DENSE_LINES = 12
+
+--- Whether `value` only says that there's nothing to give: a literal or an empty table
+const function says_nothing(value: ast.Expr): boolean
+    return true if value implements ast.Literal
+    return value is ast.Table and #value.items == 0
+end
+
+--[=[
+    Whether leaving through `stat` is bailing out: a `break`, a `continue`, or a `return` of nothing much. A `return`
+    of a computed value is a path the function is for, and reads well as an `if`.
+]=]
+const function bails(stat: ast.Stat): boolean
+    return true if stat is ast.Break or stat is ast.Continue
+    if stat is ast.Return then
+        const value = stat.values:get(1) or return true
+        return #stat.values == 1 and says_nothing(value)
+    end
+    return false
+end
+
+--- Whether `node` is an `if` with nothing but its first branch
+const function is_bare_if(node: ast.IfStat): boolean
+    return node.elsebody == nil and (node.elseifs == nil or #node.elseifs == 0)
+end
+
+--- Whether a condition names a value (`x is Ok(v)`). A guard can't do that.
+const function binds(condition: ast.Node): boolean
+    return holds(condition, ast.Binding)
+end
+
+--- Whether code follows `node` in its block: leaving from `node` is then an early exit
+const function has_more_after(node: ast.Stat): boolean
+    return node:next() ~= nil
+end
+
+--- Whether `node` is an `if` around one `return`, `break` or `continue` that a guard can say in one line
+const function could_be_guard(node: ast.IfStat): boolean
+    const conditions = node.conditions or return false
+    return false if not is_bare_if(node) or #conditions ~= 1 or #node.body.body ~= 1
+
+    const test = conditions:at(1).test
+    const stat = node.body.body:at(1)
+    return false if test is ast.Local or binds(test) or not bails(stat)
+
+    const condition = test:source()
+    const leave = stat:source()
+    const one_line = not condition:contains("\n") and not leave:contains("\n")
+    return one_line and #condition + #leave < GUARD_COLUMNS
+end
+
+const function guard_ifs(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.IfStat)
+        when could_be_guard(node) and has_more_after(node)
+        give node
+    }
+end
+
+const function is_one_line(node: ast.Node): boolean
+    const from, to = node:location()
+    return from.line == to.line
+end
+
+--- The length of the run of lines around `line` that holds no blank line
+const function dense_run(lines: { string }, line: number): number
+    local first = line
+    local last = line
+    while first > 1 and lines[first - 1]:trim() ~= "" do
+        first -= 1
+    end
+    while last < #lines and lines[last + 1]:trim() ~= "" do
+        last += 1
+    end
+    return last - first + 1
+end
+
+--- Whether `guard` returns a value the function is for from the middle of a dense block
+const function is_buried(guard: ast.Guard, lines: { string }): boolean
+    const stat = guard.stat
+    return false if not (stat is ast.Return) or bails(stat)
+
+    const from = guard:location()
+    return dense_run(lines, from.line) >= DENSE_LINES
+end
+
+const function buried_guards(doc: ast.Document): { ast.Node }
+    const lines = doc.original:split("\n")
+    return {
+        for node in doc:query(ast.Guard)
+        when is_buried(node, lines)
+        give node
+    }
+end
+
+const function one_line_ifs(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.IfStat)
+        when is_one_line(node)
+        give node
+    }
+end
+
+--- Whether a cast is where a value's type can't be known: decoding, or widening to `unknown`
+const function is_allowed_cast(cast: ast.Cast): boolean
+    const target = cast.annotation
+    return true if target is ast.TypeReference and target.name == "unknown"
+
+    const value = cast.expr
+    return value is ast.Call and is_decode(value)
+end
+
+const function casts(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Cast)
+        when not is_allowed_cast(node)
+        give node
+    }
+end
+
+const function anys(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.TypeReference)
+        when node.name == "any" and node.module == nil
+        give node
+    }
+end
+
+--- Whether a type includes `nil`. `unknown` includes it.
+const function is_optional(annotation: ast.Type): boolean
+    return true if annotation is ast.OptionalType
+    return true if annotation is ast.UnionType and annotation.isoptional
+    return annotation is ast.TypeReference and annotation.name == "unknown"
+end
+
+--- Maps keyed by any string or number, whose lookups can miss. A map keyed by a union of names can be complete.
+const OPEN_KEYS: { [string]: true? } = {
+    string = true,
+    number = true,
+}
+
+--- Whether `node` is a map with an open key type whose values can't be `nil`
+const function is_certain_lookup(node: ast.TableType): boolean
+    const indexer = node.indexer or return false
+    return false if node.isarray or is_optional(indexer.value)
+
+    const key = indexer.key
+    return key is ast.TypeReference and OPEN_KEYS[key.name] == true
+end
+
+const function certain_lookups(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.TableType)
+        when is_certain_lookup(node)
+        give node
+    }
+end
+
+const function nested_tables(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.TableType)
+        when is_one_line(node)
+        when holds(node, ast.TableType)
+        give node
+    }
+end
+
+--- Whether `call` is `table.find` over a constant list of strings: a set written as a list
+const function searches_names(call: ast.Call): boolean
+    return false if call.callee:source() ~= "table.find"
+
+    const list = call.args:get(1) or return false
+    return false if not (list is ast.Identifier)
+
+    const binding = list.binding or return false
+    const value = binding:initializer() or return false
+    return false if not (value is ast.Table) or not binding.isconst
+
+    return holds(value, ast.String) and not holds(value, ast.Call)
+end
+
+const function list_lookups(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Call)
+        when searches_names(node)
+        give node
+    }
+end
+
+--- Whether a loop's whole body is one `if` with no other branch
+const function wraps_body_in_if(loop: ast.ForStat): boolean
+    return false if #loop.body.body ~= 1
+
+    const only = loop.body.body:at(1)
+    return only is ast.IfStat and is_bare_if(only)
+end
+
+const function loops_around_if(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.ForStat)
+        when wraps_body_in_if(node)
+        give node
+    }
+end
+
+--- A loop with another inside is hard to read past this many lines
+const LONG_NEST_LINES = 15
+--- How many blocks may open inside a loop's body before the nest is hard to follow
+const DEEPEST_BLOCK = 2
+
+--- The number of blocks between `block` and `body`, `body` included
+const function depth_in(block: ast.Block, body: ast.Block): number
+    local depth = 0
+    for ancestor in block:ancestors() do
+        depth += if ancestor is ast.Block then 1 else 0
+        break if ancestor == body
+    end
+    return depth
+end
+
+const function nests_deeply(body: ast.Block): boolean
+    for block in body:query(ast.Block) do
+        return true if depth_in(block, body) > DEEPEST_BLOCK
+    end
+    return false
+end
+
+const function is_inside_loop(node: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        return true if ancestor is ast.ForStat
+    end
+    return false
+end
+
+--- Whether `loop` holds another loop in a way that's hard to read: a long one, a deep one or three loops
+const function is_hard_nest(loop: ast.ForStat): boolean
+    const inner = first_inside(loop.body, ast.ForStat) or return false
+    return true if holds(inner.body, ast.ForStat)
+
+    const from, to = loop:location()
+    return to.line - from.line >= LONG_NEST_LINES or nests_deeply(loop.body)
+end
+
+const function nested_loops(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.ForStat)
+        when not is_inside_loop(node)
+        when is_hard_nest(node)
+        give node
+    }
+end
+
+const function joined_texts(doc: ast.Document): { ast.Node }
+    return {
+        for _, empty in collected.empties(doc)
+        when collected.is_joined_text(empty)
+        give empty.declaration
+    }
+end
+
+--- A list that's only joined is left to the text rule
+const function loop_built(doc: ast.Document): { ast.Node }
+    return {
+        for _, empty in collected.empties(doc)
+        when collected.is_filled_by_next_loop(empty)
+        when not collected.is_joined_text(empty)
+        give empty.declaration
+    }
+end
+
+--- Every code rule
+export RULES: { CodeRule } = {
+    CodeRule {
+        name = "methods",
+        instruction = "several functions here take this record first: they may be better as methods on a class. "
+            .. "Keep the record when that's simpler, as with decoded JSON.",
+        example = "type Box = { size: number }\nconst function grow(box: Box) end\nexport function shrink(box: Box) end",
+        finds = receivers.shared_first_parameter,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "text-builder",
+        instruction = "build this text in a `collections.Text` with `text:push(...)`, instead of a list of strings "
+            .. "for `table.concat`",
+        example = "local function f(xs)\n    const parts = {}\n    for _, x in xs do\n        table.insert(parts, x)\n"
+            .. "    end\n    return table.concat(parts, \", \")\nend",
+        finds = joined_texts,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "comprehension",
+        instruction = "a loop that only fills a new table is a comprehension: `{ for ... when ... give item }`",
+        example = "local function f(xs)\n    const doubled = {}\n    for _, x in xs do\n        if x > 0 then\n"
+            .. "            table.insert(doubled, x * 2)\n        end\n    end\n    return doubled\nend",
+        finds = loop_built,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "guard",
+        instruction = "write the early exit as a guard: `return v if condition`, or `value or return nil`",
+        example = "local function f(x)\n    if not x then\n        return nil\n    end\n    return x\nend",
+        finds = guard_ifs,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "buried-guard",
+        instruction = "this returns a value that matters from the middle of a dense block: put blank lines around it, "
+            .. "or write it as an `if`",
+        example = "local function f(x)\n    const a = 1\n    const b = 2\n    const c = 3\n    const d = 4\n    const e = 5\n"
+            .. "    const g = 6\n    const h = 7\n    const i = 8\n    return i(a) if x\n    const j = 9\n"
+            .. "    return a + b + c + d + e + g + h + j\nend",
+        finds = buried_guards,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "one-line-if",
+        instruction = "an `if` statement is at least three lines. Only an if-else expression goes on one line.",
+        example = "if x then print(x) end",
+        finds = one_line_ifs,
+    },
+    CodeRule {
+        name = "cast",
+        instruction = "don't cast a type away: guard or `assert`. A cast is for decoded data, whose type can't be known.",
+        example = "const name = rest :: string",
+        finds = casts,
+    },
+    CodeRule {
+        name = "any",
+        instruction = "give the value its real type, or `unknown` and refine it",
+        example = "const x: any = 1",
+        finds = anys,
+    },
+    CodeRule {
+        name = "optional-lookup",
+        instruction = "a lookup can miss: make the value type optional (`{ [string]: true? }`)",
+        example = "const seen: { [string]: boolean } = {}",
+        finds = certain_lookups,
+    },
+    CodeRule {
+        name = "nested-table-type",
+        instruction = "don't nest a table type in another on one line: give the inner type a name",
+        example = "type A = { [string]: { string }? }",
+        finds = nested_tables,
+    },
+    CodeRule {
+        name = "set-not-list",
+        instruction = "a list that's only searched is a pattern, `word is \"a\" | \"b\"`, or a set when it's long: "
+            .. "`{ [string]: true? }` and `NAMES[word]`",
+        example = "const NAMES = { \"a\", \"b\" }\nprint(table.find(NAMES, \"a\"))",
+        finds = list_lookups,
+    },
+    CodeRule {
+        name = "loop-fallback",
+        instruction = "don't loop over an empty fallback: put the loop in an `if`, or leave early when the value is missing",
+        example = "for _, v in rest or {} do\n    print(v)\nend",
+        finds = empty_fallbacks,
+    },
+    CodeRule {
+        name = "loop-when",
+        instruction = "fold the `if` into the loop with `when`, one condition per line",
+        example = "for _, v in { 1 } do\n    if v > 0 then\n        print(v)\n        print(v)\n    end\nend",
+        finds = loops_around_if,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "nested-loop",
+        instruction = "move the inner loop into a named function",
+        example = "for _, a in {} do\n    for _, b in a do\n        for _, c in b do\n            print(c)\n        end\n    end\nend",
+        finds = nested_loops,
+    },
+}
+
+-- the rules about single constructs join the list, after the ones above
+table.move(style_rules.RULES, 1, #style_rules.RULES, #RULES + 1, RULES)
+table.move(layout_rules.RULES, 1, #layout_rules.RULES, #RULES + 1, RULES) -- and the layout rules

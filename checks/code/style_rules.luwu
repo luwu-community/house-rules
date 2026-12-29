@@ -1,0 +1,588 @@
+--[=[
+    The code rules about how a single construct is spelled. `code_rules.luwu` adds them to its list.
+]=]
+const .{ CodeRule } = require("./code_rule")
+const ordered_maps = require("./ordered_maps")
+const text_cuts = require("./text_cuts")
+const declarations = require("./declarations")
+const shared_members = require("./shared_members")
+const naming = require("./naming")
+
+--- The classes and ranges that only match ASCII letters
+const ASCII_LETTERS: { string } = { "%a", "%w", "%l", "%u", "a-z", "A-Z" }
+--- The `string` functions whose second argument is a pattern
+const PATTERN_FUNCTIONS: { [string]: true? } = {
+    find = true,
+    match = true,
+    gmatch = true,
+    gsub = true,
+}
+
+const function is_inside(node: ast.Node, holder: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        return true if ancestor == holder
+    end
+    return false
+end
+
+--- Whether `value` answers yes or no. A check like that reads well named in a `const` above the `if`.
+const function is_check(value: ast.Expr): boolean
+    return value is ast.Binary or value is ast.Unary
+end
+
+--- Whether `local_stat` only feeds the `if` right after it: `if const` says that in one line
+const function feeds_next_if(local_stat: ast.Local): boolean
+    return false if #local_stat.bindings ~= 1 or #local_stat.values ~= 1
+    return false if is_check(local_stat.values:at(1))
+
+    const following = local_stat:next()
+    return false if not (following is ast.IfStat)
+
+    const conditions = following.conditions or return false
+    const test = conditions:at(1).test
+    const binding = local_stat.bindings:at(1)
+    return false if #conditions ~= 1 or not (test is ast.Identifier) or test.binding ~= binding
+
+    for use in binding:uses() do
+        return false if not is_inside(use, following)
+    end
+    return true
+end
+
+--- Whether `local_stat` names what a result's `:ok()` or `:err()` gives. An `is` pattern binds that in one step.
+const function names_result(local_stat: ast.Local): boolean
+    const value = local_stat.values:get(1) or return false
+    return false if not (value is ast.MethodCall)
+
+    return #value.args == 0 and value.method is "ok" | "err"
+end
+
+const function if_consts(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Local)
+        when feeds_next_if(node) and not names_result(node)
+        give node
+    }
+end
+
+--- Whether `entry` is written `name = name`
+const function repeats_name(entry: ast.TableEntry): boolean
+    return false if not (entry is ast.TableProperty)
+
+    const key = entry.key
+    const value = entry.value
+    return key is ast.String and value is ast.Identifier and key.value == value.name
+end
+
+const function is_all_repeats(node: ast.Table): boolean
+    const source = node:source()
+    return false if #node.items < 2 or source:startswith(".{")
+
+    for _, entry in node.items do
+        return false if not repeats_name(entry)
+    end
+    return true
+end
+
+const function long_records(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Table)
+        when is_all_repeats(node)
+        give node
+    }
+end
+
+const function is_called(use: ast.Identifier): boolean
+    const holder = use:parent()
+    return holder is ast.Call and holder.callee == use
+end
+
+--- Whether `local_stat` names a function that's only ever called
+const function is_function_value(local_stat: ast.Local): boolean
+    return false if #local_stat.bindings ~= 1 or #local_stat.values ~= 1
+    return false if not (local_stat.values:at(1) is ast.Function)
+
+    const binding = local_stat.bindings:at(1)
+    const reads = binding:uses()
+    const uses = reads:all()
+    for _, use in uses do
+        return false if not is_called(use)
+    end
+    return #uses > 0
+end
+
+const function function_values(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Local)
+        when is_function_value(node)
+        give node
+    }
+end
+
+--- Whether `guard` ends a run of guards on a binding and another binding follows with no blank line
+const function crowds_next(guard: ast.Guard): boolean
+    const following = guard:next()
+    return false if not (following is ast.Local)
+
+    local before = guard:previous()
+    while before ~= nil and before is ast.Guard do
+        before = before:previous()
+    end
+    return false if not (before is ast.Local)
+
+    const binding = before.bindings:at(1)
+    const reads = {
+        for use in binding:uses()
+        when is_inside(use, guard)
+        give use
+    }
+    const _, last = guard:location()
+    const first = following:location()
+    return #reads > 0 and first.line == last.line + 1
+end
+
+const function crowded_guards(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Guard)
+        when crowds_next(node)
+        give node
+    }
+end
+
+const function is_or(node: ast.Node?): boolean
+    return node is ast.Binary and node.op == "or"
+end
+
+--- The one expression every part of an `or` chain compares with a string, or nil when the chain is something else
+const function compared_in(node: ast.Expr): string?
+    return nil if not (node is ast.Binary)
+
+    if node.op == "or" then
+        const left = compared_in(node.left) or return nil
+        return if compared_in(node.right) == left then left else nil
+    end
+    return if node.op == "eq" and node.right is ast.String then node.left:source() else nil
+end
+
+const function or_chains(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Binary)
+        when node.op == "or"
+        when not is_or(node:parent())
+        when compared_in(node) ~= nil
+        give node
+    }
+end
+
+const function has_one_arm(node: ast.MatchStat): boolean
+    local cases = 0
+    for _, arm in node.arms do
+        cases += if arm.kind == "else" then 0 else 1
+    end
+    return cases == 1
+end
+
+const function single_arms(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.MatchStat)
+        when has_one_arm(node)
+        give node
+    }
+end
+
+--- The declarations that name a result's value only to test it
+const function result_bindings(doc: ast.Document): { ast.Node }
+    const inline: { ast.Node } = {
+        for node in doc:query(ast.Condition)
+        when const test = node.test
+        when test is ast.Local and names_result(test)
+        give test
+    }
+    const above: { ast.Node } = {
+        for node in doc:query(ast.Local)
+        when names_result(node) and feeds_next_if(node)
+        give node
+    }
+    table.move(above, 1, #above, #inline + 1, inline) -- appends the ones declared above their `if`
+    return inline
+end
+
+--- Whether the statement holding `node` has a comment above it or after it
+const function is_commented(node: ast.Node): boolean
+    local current = node
+    local holder = current:parent()
+    while holder ~= nil and not (holder is ast.Block) do
+        current = holder
+        holder = current:parent()
+    end
+    const comments = current.comments or return false
+    return #comments.above > 0 or comments.after ~= nil
+end
+
+const function bare_moves(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Call)
+        when node.callee:source() == "table.move" and not is_commented(node)
+        give node
+    }
+end
+
+const function is_exported(stat: ast.Stat): boolean
+    return stat.binding.isexported if stat is ast.LocalFunction
+    return stat.isexported if stat is ast.TypeAlias or stat implements ast.ClassLike
+    return stat.bindings:at(1).isexported if stat is ast.Local
+    return false
+end
+
+--- Whether `comment` accepts flagged code. Such a comment isn't a doc comment.
+const function accepts_code(comment: ast.Comment): boolean
+    const written = comment.text:trim()
+    return written:startswith("allow(")
+end
+
+--- Whether `stat` is a module's function, type or export with a plain comment or, when exported, none
+const function lacks_doc(stat: ast.Stat): boolean
+    const declares = stat is ast.LocalFunction or stat is ast.TypeAlias or stat implements ast.ClassLike
+    const exported = is_exported(stat)
+    return false if not declares and not exported
+
+    const comments = stat.comments or return exported
+    const written = {
+        for _, comment in comments.above
+        when not accepts_code(comment)
+        give comment
+    }
+    const nearest = written[#written] or return exported
+    return not nearest.isdoc
+end
+
+const function missing_docs(doc: ast.Document): { ast.Node }
+    return {
+        for _, stat in doc.root.body
+        when lacks_doc(stat)
+        give stat
+    }
+end
+
+--- The literal pattern `call` passes to a `string` function, written either way
+const function pattern_of(call: ast.Node): string?
+    local argument: ast.Expr? = nil
+    if call is ast.MethodCall and PATTERN_FUNCTIONS[call.method] then
+        argument = call.args:get(1)
+    elseif call is ast.Call then
+        const callee = call.callee:source()
+        const name = callee:match("^string%.(.+)$")
+        argument = if name and PATTERN_FUNCTIONS[name] then call.args:get(2) else nil
+    end
+    return if argument is ast.String then argument.value else nil
+end
+
+--[=[
+    Whether `pattern` matches letters by a class or range that only knows ASCII. Luwu names and prose are any Unicode
+    text. A path pattern is left alone.
+]=]
+const function reads_ascii(pattern: string): boolean
+    const is_path = pattern:contains("/") or pattern:startswith("%.")
+    return false if is_path
+
+    for _, ascii in ASCII_LETTERS do
+        return true if pattern:contains(ascii)
+    end
+    return false
+end
+
+const function matches_ascii(call: ast.Node): boolean
+    const pattern = pattern_of(call) or return false
+    return reads_ascii(pattern)
+end
+
+const function ascii_patterns(doc: ast.Document): { ast.Node }
+    const found: { ast.Node } = {
+        for node in doc:query(ast.Call)
+        when matches_ascii(node)
+        give node
+    }
+    const methods: { ast.Node } = {
+        for node in doc:query(ast.MethodCall)
+        when matches_ascii(node)
+        give node
+    }
+    table.move(methods, 1, #methods, #found + 1, found) -- appends the method calls
+    return found
+end
+
+--- Whether a line of the if-then-else expression `node` starts with `then`
+const function has_leading_then(node: ast.IfExpr): boolean
+    const source = node:original()
+    for _, line in source:split("\n") do
+        const start = line:trim()
+        return true if start == "then" or start:startswith("then ")
+    end
+    return false
+end
+
+const function leading_thens(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.IfExpr)
+        when has_leading_then(node)
+        give node
+    }
+end
+
+--- An if-then-else expression with this many `elseif`s wants to be a `match`
+const MATCH_ELSEIFS = 2
+
+const function long_if_exprs(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.IfExpr)
+        when const elseifs = node.elseifs
+        when #elseifs >= MATCH_ELSEIFS
+        give node
+    }
+end
+
+--- Whether `node` is a list of numbers that code can write to, such as `{ number }`
+const function is_number_list(node: ast.TableType): boolean
+    const indexer = node.indexer or return false
+    return false if not node.isarray or indexer.access == "read"
+
+    const element = indexer.value
+    return element:source() == "number"
+end
+
+const function number_lists(doc: ast.Document): { ast.Node }
+    const source = doc.original
+    return {} if not source:contains("--!optimize 2")
+    return {
+        for node in doc:query(ast.TableType)
+        when is_number_list(node)
+        give node
+    }
+end
+
+--- Whether `entry` is written `name = value`
+const function is_named(entry: ast.TableEntry): boolean
+    return entry is ast.TableProperty and entry.syntax == "name"
+end
+
+--- Whether `node` is a `.{ ... }` whose every field is written `name = value`
+const function is_useless_shorthand(node: ast.Table): boolean
+    const source = node:source()
+    return false if not source:startswith(".{") or #node.items == 0
+
+    for _, entry in node.items do
+        return false if not is_named(entry)
+    end
+    return true
+end
+
+const function useless_shorthands(doc: ast.Document): { ast.Node }
+    return {
+        for node in doc:query(ast.Table)
+        when is_useless_shorthand(node)
+        give node
+    }
+end
+
+--- Line-by-line `gmatch` patterns, each written without its captures, `?` or `\r`
+const LINE_PATTERNS: { [string]: true? } = {
+    ["[^\n]+"] = true,
+    ["[^\n]*"] = true,
+    ["[^\n]*\n"] = true,
+    [".-\n"] = true,
+}
+
+--- Whether `call` is a `gmatch` over the lines of a text
+const function walks_lines(call: ast.Node): boolean
+    const source = call:source()
+    return false if not source:contains("gmatch")
+
+    const pattern = pattern_of(call) or return false
+    const bare = pattern:gsub("[()?\r]", "")
+    return LINE_PATTERNS[bare] == true
+end
+
+--- The `gmatch` calls in a seal script that `str.splitlines` does better
+const function hand_split_lines(doc: ast.Document): { ast.Node }
+    const source = doc.original
+    return {} if not source:contains("require(\"@std/")
+
+    const found: { ast.Node } = {
+        for node in doc:query(ast.Call)
+        when walks_lines(node)
+        give node
+    }
+    const methods: { ast.Node } = {
+        for node in doc:query(ast.MethodCall)
+        when walks_lines(node)
+        give node
+    }
+    table.move(methods, 1, #methods, #found + 1, found) -- appends the method calls
+    return found
+end
+
+--- The rules about single constructs
+export RULES: { CodeRule } = {
+    CodeRule {
+        name = "byte-cut",
+        instruction = "`sub` counts bytes: cut and splice readable text as a `collections.Text`, whose `find` and `sub` "
+            .. "count the same way, or use `textsub`. Say in a comment if the value is ASCII or raw bytes.",
+        example = "local title = \"héllo\"\nlocal short = title:sub(1, 3)",
+        finds = text_cuts.byte_cuts,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "splitlines",
+        instruction = "split lines with `str.splitlines` from `@std/str`, which also handles `\\r\\n` and keeps empty "
+            .. "lines",
+        example = "local fs = require(\"@std/fs\")\nfor line in (\"a\"):gmatch(\"[^\\n]+\") do\n    print(line, fs)\nend",
+        finds = hand_split_lines,
+    },
+    CodeRule {
+        name = "useless-shorthand",
+        instruction = "no field of this `.{ ... }` uses the shorthand: drop the `.`",
+        example = "local t = .{ a = 1 }",
+        finds = useless_shorthands,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "redundant-public",
+        instruction = "every member is `public`, which is the default: remove the keyword from all of them",
+        example = "class P\n    public x = 1\n    public y = 2\nend",
+        finds = declarations.redundant_public,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "trait-of-variants",
+        instruction = "every declaration nested in this trait says `variant`: write it as an `enum`",
+        example = "trait Shape\n    variant class Circle end\n    variant class Square end\nend",
+        finds = declarations.traits_of_variants,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "enum-of-associates",
+        instruction = "every declaration nested in this enum says `associated`: write it as a `trait`",
+        example = "enum Tools\n    associated class Saw end\n    associated class Axe end\nend",
+        finds = declarations.enums_of_associates,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "shared-prefix",
+        instruction = "this name starts with the same word as a declaration above it: nest them in one class, trait or "
+            .. "enum named after the word",
+        example = "class LoadError end\nclass LoadResult end",
+        finds = declarations.shared_prefixes,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "shared-members",
+        instruction = "this class repeats two or more fields or methods of a class above it: move them to a trait that "
+            .. "both implement",
+        example = "class Cat\n    name = \"\"\n    age = 0\nend\nclass Dog\n    name = \"\"\n    age = 0\nend",
+        finds = shared_members.repeated,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "ordered-map",
+        instruction = "this list and map point at each other: use `collections.OrderedMap`, which keeps both "
+            .. "(needs `DebugLuwuBuiltinClasses`)",
+        example = "local order, at = {}, {}\nlocal key = \"a\"\ntable.insert(order, key)\nat[key] = #order",
+        finds = ordered_maps.hand_made,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "number-list",
+        instruction = "in an `--!optimize 2` file, do math over a `collections.Vec<number>`, whose numbers are unboxed "
+            .. "(needs `DebugLuwuBuiltinClasses`)",
+        example = "--!optimize 2\nlocal sizes: { number } = {}",
+        finds = number_lists,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "match-expr",
+        instruction = "three conditions or more read better as a `match` expression, with `when` arms for ranges, or as "
+            .. "guards when each tests something different",
+        example = "local x = 1\nlocal s = if x == 1 then \"a\" elseif x == 2 then \"b\" elseif x == 3 then \"c\" else \"d\"",
+        finds = long_if_exprs,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "leading-then",
+        instruction = "in an if-then-else expression, `then` ends the condition's line and never starts one",
+        example = "local c, x, z = true, 1, 2\nlocal foo = if c\n    then x\n    else z",
+        finds = leading_thens,
+    },
+    CodeRule {
+        name = "if-const",
+        instruction = "bind it in the condition: `if const x = ... then`",
+        example = "local function f(t)\n    const x = t.a\n    if x then\n        print(x)\n    end\nend",
+        finds = if_consts,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "record-shorthand",
+        instruction = "write `.{ a, b }` for `{ a = a, b = b }`",
+        example = "local a, b = 1, 2\nlocal t = { a = a, b = b }",
+        finds = long_records,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "const-function",
+        instruction = "declare a function that's only called as `const function name(...)`",
+        example = "const f = function(x)\n    return x\nend\nprint(f(1))",
+        finds = function_values,
+    },
+    CodeRule {
+        name = "naming",
+        instruction = "`snake_case` for values, `PascalCase` for types, classes and stringleton union values",
+        example = "local myValue = 1",
+        finds = naming.misnamed,
+    },
+    CodeRule {
+        name = "guard-spacing",
+        instruction = "put a blank line after a binding's guards, before the next binding",
+        example = "local function f(t)\n    const a = t.a\n    return if not a\n    const b = t.b\n    return a, b\nend",
+        finds = crowded_guards,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "or-chain",
+        instruction = "write one pattern, `x is \"a\" | \"b\"`: it compares strings and allocates nothing",
+        example = "local function f(x)\n    return x == \"a\" or x == \"b\" or x == \"c\"\nend",
+        finds = or_chains,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "single-arm-match",
+        instruction = "a `match` with one `case` is an `if`: `if x is ... then`",
+        example = "local x = 1\nmatch x\ncase is 1 then\n    print(x)\nelse\n    print(2)\nend",
+        finds = single_arms,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "result-method",
+        instruction = "bind a result's value with a pattern, `if result is Err(err) then`, not `const err = result:err()`",
+        example = "local function f(r)\n    if const err = r:err() then\n        print(err)\n    end\nend",
+        finds = result_bindings,
+        needs_luwu = true,
+    },
+    CodeRule {
+        name = "table-move",
+        instruction = "say in a comment what `table.move` copies where: its argument order doesn't read by itself",
+        example = "local a, b = {}, {}\ntable.move(a, 1, #a, 1, b)",
+        finds = bare_moves,
+    },
+    CodeRule {
+        name = "doc-comment",
+        instruction = "document a declaration with `---` or `--[=[ ]=]`, every export included",
+        example = "-- adds one\nlocal function f(x)\n    return x + 1\nend",
+        finds = missing_docs,
+    },
+    CodeRule {
+        name = "unicode",
+        instruction = "`%a`, `%w`, `%l`, `%u` and `a-z` only match ASCII, and Luwu names are any Unicode: split with "
+            .. "`collections.Text(s):words(nil, nil, \"name\")`, or plain `words()` for prose",
+        example = "local n = (\"abc\"):match(\"%a+\")",
+        finds = ascii_patterns,
+    },
+}

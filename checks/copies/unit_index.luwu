@@ -1,0 +1,539 @@
+--!native
+--!optimize 2
+--[=[
+    Every function and type in a project, kept in a cache file so that a hook can search them in a few milliseconds. Each
+    lookup compares every file's size and change times with the ones in the cache, and reads the files that differ again.
+]=]
+-- allow-file(set-not-list): a kind is stored as its place in KINDS
+-- allow-file(nested-loop): a hook goes over every unit of a project in a few milliseconds here, and calls would cost more
+-- allow-file(ascii): paths and byte offsets, not prose
+-- allow-file(number-list): the lists hold hashes read from a buffer and are short
+const fs = require("@std/fs")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const shapes = require("./code_shapes")
+
+type Shape = shapes.Shape
+type Unit = shapes.Unit
+
+--- The folder with one cache file per project and language
+const CACHE = `{config.CACHE}/code-units`
+--- The files that decide what a cache holds
+const READERS = { "unit_index", "code_shapes", "cpp_units", "luwu_units", "rust_units" }
+--- Changes when one of those files does. A cache from another version is dropped.
+const VERSION = do
+    const folder = (debug.info(1, "s")):match("(/.*)/[^/]*$") or "."
+    const stamps = {
+        for _, name in READERS
+        give do
+            const entry = (try fs.file.from(`{folder}/{name}.luwu`)):ok()
+            const changed_at = if entry then entry:metadata().modified_at else nil
+            give if entry and changed_at then `{entry:size()} {changed_at.unix_timestamp}` else "unknown"
+    }
+    give table.concat(stamps, " ")
+
+--- The bytes in front of a unit's hashes: four for each number that `pack` writes first
+const HEAD = 8 * 4
+const KINDS: { shapes.Kind } = { "Function", "Record", "Names" }
+
+--- The smallest hashes in two near copies are mostly the same. A search only compares this many.
+const SKETCH = 16
+--- How alike two units' words have to be for a closer look
+const CLOSER_LOOK = 0.3
+--- How many of the smallest hashes have to match for a closer look
+const CLOSER_SKETCH = 5
+--- How many units get a closer look
+const MAX_CANDIDATES = 30
+--- How many pieces a function needs before it's looked for inside a bigger one
+const MIN_INSIDE = 12
+
+--- The units of one file as 32-bit numbers. `stamp` changes with the file.
+export type Record = {
+    path: string,
+    stamp: string,
+    data: buffer,
+}
+
+--- A file and what changes with it
+export type Listed = {
+    path: string,
+    stamp: string,
+}
+
+--- A unit in the index and the file it's in
+export type Indexed = {
+    path: string,
+    unit: Unit,
+    --- how alike the two units' words are, from 0 to 1. A rare word counts for more.
+    alike: number,
+}
+
+--- Where a unit is and what it's called
+export type Place = {
+    path: string,
+    kind: shapes.Kind,
+    name: string,
+    line: number,
+    last_line: number,
+}
+
+--- Some bytes of a file whose units a search leaves out
+export type Hole = {
+    path: string,
+    from: number,
+    to: number,
+}
+
+const function sorted_keys(map: { read [number]: unknown }): { number }
+    const keys = { for key, _ in map give key }
+    table.sort(keys)
+    return keys
+end
+
+--- `size` rounded up to a multiple of the four bytes in a number
+const function padded(size: number): number
+    return (size + 3) // 4 * 4
+end
+
+--- The record data for `units`
+export function pack(units: { Unit }): buffer
+    local size = 0
+    for _, unit in units do
+        const words = sorted_keys(unit.shape.words)
+        size += HEAD + (#words + unit.shape.count) * 4 + padded(#unit.name)
+    end
+
+    const data = buffer.create(size)
+    local at = 0
+    const function write(number: number)
+        buffer.writeu32(data, at, number)
+        at += 4
+    end
+    for _, unit in units do
+        const words = sorted_keys(unit.shape.words)
+        const pieces = sorted_keys(unit.shape.pieces)
+        write(unit.line)
+        write(unit.last_line)
+        write(unit.from)
+        write(unit.to)
+        write(table.find(KINDS, unit.kind) or 0)
+        write(#pieces)
+        write(#words)
+        write(#unit.name)
+        for _, word in words do
+            write(word)
+        end
+        for _, piece in pieces do
+            write(piece)
+        end
+        buffer.writestring(data, at, unit.name)
+        at += padded(#unit.name)
+    end
+    return data
+end
+
+const function read_set(data: buffer, at: number, count: number): { [number]: true? }
+    return {
+        for index = 0, count - 1
+        give [buffer.readu32(data, at + index * 4)] = true
+    }
+end
+
+--- The unit at `at` in a record's data. Its words are hashes with no text.
+const function unit_at(data: buffer, at: number): Unit
+    const count = buffer.readu32(data, at + 20)
+    const word_count = buffer.readu32(data, at + 24)
+    const name_size = buffer.readu32(data, at + 28)
+    const words_at = at + HEAD
+    const pieces_at = words_at + word_count * 4
+    const words: { [number]: string? } = {
+        for index = 0, word_count - 1
+        give [buffer.readu32(data, words_at + index * 4)] = ""
+    }
+    return {
+        kind = KINDS[buffer.readu32(data, at + 16)],
+        name = buffer.readstring(data, pieces_at + count * 4, name_size),
+        line = buffer.readu32(data, at),
+        last_line = buffer.readu32(data, at + 4),
+        from = buffer.readu32(data, at + 8),
+        to = buffer.readu32(data, at + 12),
+        shape = .{ pieces = read_set(data, pieces_at, count), count, words },
+    }
+end
+
+--- Where the unit after the one at `at` starts
+const function next_unit(data: buffer, at: number): number
+    const numbers = buffer.readu32(data, at + 20) + buffer.readu32(data, at + 24)
+    return at + HEAD + numbers * 4 + padded(buffer.readu32(data, at + 28))
+end
+
+--- Whether the unit at `at` in a record's data has the words in `hashes` and then the pieces in it
+const function has_hashes(data: buffer, at: number, hashes: { number }): boolean
+    for index, hash in hashes when buffer.readu32(data, at + HEAD + (index - 1) * 4) ~= hash do
+        return false
+    end
+    return true
+end
+
+--- The units in `records` outside `hole` that are the same code as `unit`. It's quicker than a search because it needs no index.
+export function same_code(records: { Record }, unit: Unit, hole: Hole): { Indexed }
+    const words = sorted_keys(unit.shape.words)
+    const hashes = table.clone(words)
+    const pieces = sorted_keys(unit.shape.pieces)
+    table.move(pieces, 1, #pieces, #hashes + 1, hashes) -- appends the pieces
+    const kind = table.find(KINDS, unit.kind) or 0
+    const found: { Indexed } = {}
+    for _, record in records do
+        const data = record.data
+        local at = 0
+        while at < buffer.len(data) do
+            const is_in_hole =
+                record.path == hole.path
+                and buffer.readu32(data, at + 12) >= hole.from
+                and buffer.readu32(data, at + 8) <= hole.to
+            const is_same_size =
+                buffer.readu32(data, at + 16) == kind
+                and buffer.readu32(data, at + 20) == #pieces
+                and buffer.readu32(data, at + 24) == #words
+            if is_same_size and not is_in_hole and has_hashes(data, at, hashes) then
+                table.insert(found, {
+                    path = record.path,
+                    unit = unit_at(data, at),
+                    alike = 1,
+                })
+            end
+            at = next_unit(data, at)
+        end
+    end
+    return found
+end
+
+--- Finds units like the ones it's asked about
+export class Index
+    private const records: { Record }
+    --- what each word is worth: a word that few units use is worth more
+    private const worth: { [number]: number? }
+    --- the total worth of each unit's words. The first is for the first unit of the first record.
+    private const totals: { number }
+
+    public function __init(self, records: { Record })
+        self.records = records
+
+        const uses: { [number]: number? } = {}
+        local count = 0
+        for _, record in records do
+            const data = record.data
+            const size = buffer.len(data)
+            local at = 0
+            while at < size do
+                const words_at = at + HEAD
+                for word_at = words_at, words_at + buffer.readu32(data, at + 24) * 4 - 4, 4 do
+                    const word = buffer.readu32(data, word_at)
+                    uses[word] = (uses[word] or 0) + 1
+                end
+                count += 1
+                at = next_unit(data, at)
+            end
+        end
+
+        const worth: { [number]: number? } = {
+            for word, times in uses when times
+            give [word] = math.log((count + 1) / times)
+        }
+        self.worth = worth
+
+        const totals: { number } = {}
+        for _, record in records do
+            const data = record.data
+            const size = buffer.len(data)
+            local at = 0
+            while at < size do
+                const words_at = at + HEAD
+                local total = 0
+                for word_at = words_at, words_at + buffer.readu32(data, at + 24) * 4 - 4, 4 do
+                    total += worth[buffer.readu32(data, word_at)] or 0
+                end
+                table.insert(totals, total)
+                at = next_unit(data, at)
+            end
+        end
+        self.totals = totals
+    end
+
+    --- The units outside `hole` that are the same code as `unit`
+    public function same(self, unit: Unit, hole: Hole): { Indexed }
+        return same_code(self.records, unit, hole)
+    end
+
+    --- How many units there are
+    public function size(self): number
+        return #self.totals
+    end
+
+    --- What `word` is worth. A word that no unit uses is worth the most.
+    public function worth_of(self, word: number): number
+        return self.worth[word] or math.log(#self.totals + 1)
+    end
+
+    --- What a word is worth when `uses` units have it
+    public function worth_when(self, uses: number): number
+        return math.log((#self.totals + 1) / uses)
+    end
+
+    --- Every unit, for going over a whole project
+    public function units(self): { Indexed }
+        const found: { Indexed } = {}
+        for _, record in self.records do
+            const data = record.data
+            local at = 0
+            while at < buffer.len(data) do
+                const unit = unit_at(data, at)
+                table.insert(found, .{ path = record.path, unit, alike = 1 })
+                at = next_unit(data, at)
+            end
+        end
+        return found
+    end
+
+    --- The place of each unit
+    public function places(self): { Place }
+        const found: { Place } = {}
+        for _, record in self.records do
+            const data = record.data
+            local at = 0
+            while at < buffer.len(data) do
+                const numbers = buffer.readu32(data, at + 20) + buffer.readu32(data, at + 24)
+                table.insert(found, {
+                    path = record.path,
+                    kind = KINDS[buffer.readu32(data, at + 16)],
+                    name = buffer.readstring(data, at + HEAD + numbers * 4, buffer.readu32(data, at + 28)),
+                    line = buffer.readu32(data, at),
+                    last_line = buffer.readu32(data, at + 4),
+                })
+                at = next_unit(data, at)
+            end
+        end
+        return found
+    end
+
+    --- Whether the unit at each index of `places` uses one of `words`
+    public function users(self, words: { [number]: true? }): { boolean }
+        const found: { boolean } = {}
+        for _, record in self.records do
+            const data = record.data
+            local at = 0
+            while at < buffer.len(data) do
+                const first = at + HEAD
+                local uses = false
+                for
+                    word_at = first, first + buffer.readu32(data, at + 24) * 4 - 4, 4
+                    when words[buffer.readu32(data, word_at)]
+                do
+                    uses = true
+                    break
+                end
+                table.insert(found, uses)
+                at = next_unit(data, at)
+            end
+        end
+        return found
+    end
+
+    --[=[
+        The units outside `hole` of the same kind as `unit` that use the same words or have the same pieces, the most
+        alike first
+    ]=]
+    public function candidates(self, unit: Unit, hole: Hole): { Indexed }
+        const shape = unit.shape
+        const words: { [number]: number? } = {}
+        local own_total = 0
+        for word, _ in shape.words do
+            const worth = self:worth_of(word)
+            words[word] = worth
+            own_total += worth
+        end
+        const sketch: { [number]: true? } = {}
+        for index, piece in sorted_keys(shape.pieces) do
+            break if index > SKETCH
+            sketch[piece] = true
+        end
+        const enough_pieces = math.min(CLOSER_SKETCH, math.max(2, shape.count // 2))
+        const kind = table.find(KINDS, unit.kind) or 0
+
+        type Near = {
+            data: buffer,
+            path: string,
+            at: number,
+            alike: number,
+        }
+        const found: { Near } = {}
+        const totals = self.totals
+        local index = 0
+        for _, record in self.records do
+            const data = record.data
+            const size = buffer.len(data)
+            const has_hole = record.path == hole.path
+            local at = 0
+            while at < size do
+                index += 1
+                const here = at
+                at = next_unit(data, here)
+                continue if buffer.readu32(data, here + 16) ~= kind
+
+                const count = buffer.readu32(data, here + 20)
+                const words_at = here + HEAD
+                const pieces_at = words_at + buffer.readu32(data, here + 24) * 4
+                local shared = 0
+                for word_at = words_at, pieces_at - 4, 4 do
+                    shared += words[buffer.readu32(data, word_at)] or 0
+                end
+                local same_pieces = 0
+                for
+                    piece_at = pieces_at, pieces_at + math.min(count, SKETCH) * 4 - 4, 4
+                    when sketch[buffer.readu32(data, piece_at)]
+                do
+                    same_pieces += 1
+                end
+
+                const total = totals[index]
+                const alike = shared / math.sqrt(math.max(own_total * total, 1))
+                -- a small unit whose words are all in a bigger one may have been written out there
+                const is_inside = count >= MIN_INSIDE and shared >= total * 0.6
+                const is_close = alike >= CLOSER_LOOK or same_pieces >= enough_pieces or is_inside
+                const is_in_hole =
+                    has_hole
+                    and buffer.readu32(data, here + 12) >= hole.from
+                    and buffer.readu32(data, here + 8) <= hole.to
+                if is_close and not is_in_hole then
+                    table.insert(found, {
+                        data = data,
+                        path = record.path,
+                        at = here,
+                        alike = math.max(alike, same_pieces / SKETCH, if is_inside then math.min(1, shared / 20) else 0),
+                    })
+                end
+            end
+        end
+        table.sort(found, function(a: Near, b: Near): boolean
+            return a.alike > b.alike
+        end)
+        return {
+            for place_index, place in found
+            when place_index <= MAX_CANDIDATES
+            give {
+                path = place.path,
+                unit = unit_at(place.data, place.at),
+                alike = place.alike,
+            }
+        }
+    end
+end
+
+--- A cache file that nothing has written for this many days is deleted. The next search in that project is a slow one.
+const KEPT_DAYS = 30
+
+--- The first line of a cache file has this many bytes
+const FIRST_LINE = 256
+
+--- The records in the cache file at `path`, or none when it's missing, cut short, or from another version
+const function load(path: string): { [string]: Record? }
+    const data = fs.file.try_readbytes(path) or return {}
+    return {} if buffer.len(data) < FIRST_LINE
+
+    const first_line = buffer.readstring(data, 0, FIRST_LINE)
+    const version, header_size, full_size = first_line:match("^([^\n|]+)|(%d+)|(%d+)\n")
+    const is_whole = version == VERSION and tonumber(full_size) == buffer.len(data)
+    return {} if not is_whole
+
+    const header = buffer.readstring(data, FIRST_LINE, tonumber(header_size) or 0)
+    const records: { [string]: Record? } = {}
+    local at = FIRST_LINE + #header
+    for file, stamp, size in header:gmatch("([^\t\n]+)\t([^\t\n]*)\t(%d+)\n") when stamp do
+        const length = tonumber(size) or 0
+        const own = buffer.create(length)
+        buffer.copy(own, 0, data, at, length)
+        records[file] = .{ path = file, stamp, data = own }
+        at += length
+    end
+    return records
+end
+
+--- Writes the cache file in one step, for a hook in another session to read a whole one
+const function save(path: string, records: { Record })
+    const header = table.concat({
+        for _, record in records
+        give `{record.path}\t{record.stamp}\t{buffer.len(record.data)}\n`
+    })
+    local size = FIRST_LINE + #header
+    for _, record in records do
+        size += buffer.len(record.data)
+    end
+
+    const data = buffer.create(size)
+    buffer.writestring(data, 0, `{VERSION}|{#header}|{size}\n`)
+    buffer.writestring(data, FIRST_LINE, header)
+    local at = FIRST_LINE + #header
+    for _, record in records do
+        buffer.copy(data, at, record.data)
+        at += buffer.len(record.data)
+    end
+    fs.dir.ensure(CACHE, true)
+    -- the cache of a removed worktree is never written again
+    process.run({
+        program = "find",
+        args = { CACHE, "-type", "f", "-mtime", `+{KEPT_DAYS}`, "-delete" },
+    })
+    const temporary = `{path}.{os.time()}-{math.random(1, 1e9)}.tmp`
+    fs.writefile(temporary, data)
+    fs.move(temporary, path)
+end
+
+--- The seconds after a change in which another one could leave the same times on the file
+const SETTLING = 2
+
+--- Whether nothing has changed the file with this stamp for a while. A stamp ends with the time of the last change.
+const function is_settled(stamp: string): boolean
+    const changed_at = tonumber(stamp:match("(%d+)%.%d+$")) or math.huge
+    return changed_at < os.time() - SETTLING
+end
+
+--- The cache file called `name`
+export function cache_file(name: string): string
+    return `{CACHE}/{(name:gsub("[^%w%-]", "_"))}`
+end
+
+--- The units in `files` as they are now. Give `find` a function that reads one file's units.
+export function open(name: string, files: { Listed }, find: (source: string, first_line: number?) -> { Unit }): { Record }
+    const cache = cache_file(name)
+    const known = load(cache)
+    const records: { Record } = {}
+    const listed: { [string]: true? } = {}
+    local changed = false
+    for _, file in files do
+        listed[file.path] = true
+        const record = known[file.path]
+        if record and record.stamp == file.stamp then
+            table.insert(records, record)
+            continue
+        end
+
+        const source = fs.file.try_read(file.path) or continue
+        table.insert(records, {
+            path = file.path,
+            stamp = if is_settled(file.stamp) then file.stamp else "",
+            data = pack(find(source)),
+        })
+        changed = true
+    end
+    for path, _ in known do
+        changed = changed or not listed[path]
+    end
+    if changed then
+        -- a cache that can't be written only makes the next search slower
+        pcall(function()
+            save(cache, records)
+            return nil
+        end)
+    end
+    return records
+end

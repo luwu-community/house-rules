@@ -1,0 +1,31 @@
+--- The comments that accept flagged code: `allow(<rule>): <why>` after `//` in C++ and after `--` in Luwu
+
+--- Whether a comment on `line` accepts the rule `name` and says why. `marker` starts a comment.
+export function accepts(line: string, marker: "//" | "--", name: string): boolean
+    const start = if marker == "//" then "//" else "%-%-"
+    const names = line:match(`{start}%s*allow%(([^)]*)%):%s*%S`) or return false
+    for _, accepted in names:split(",") do
+        return true if accepted:trim() == name
+    end
+    return false
+end
+
+--- The first of the comments, attributes, and doc comments right above line `number`, or `number` when there are none
+export function first_above(lines: { string }, number: number, marker: "//" | "--"): number
+    local first = number
+    local in_block = false
+    while first > 1 do
+        const code = lines[first - 1]:trim()
+        if marker == "--" and code:endswith("]=]") then
+            in_block = true
+        end
+        const is_passed = in_block or code:startswith(marker) or code:startswith("@") or code:startswith("#[")
+        break if not is_passed
+
+        if code:startswith("--[=[") then
+            in_block = false
+        end
+        first -= 1
+    end
+    return first
+end

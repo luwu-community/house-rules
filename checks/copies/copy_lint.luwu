@@ -1,0 +1,214 @@
+--[=[
+    Two rules about writing code that the project already has. `copied-code` refuses a function or type that's nearly
+    the same as an existing one. `similar-code` points at existing code that likely does the same job.
+]=]
+const advice_text = require("@checks/shared/advice")
+const allow = require("@checks/shared/allow")
+const copies = require("./copies")
+const languages = require("./languages")
+const projects = require("./projects")
+
+type Unit = copies.Unit
+type Match = copies.Match
+
+--- The two rules, from certain to likely
+export type Rule = "copied-code" | "similar-code"
+
+--- The most existing units named for one written unit
+const MAX_NAMED = 3
+--- The most rare names shown for one existing unit
+const MAX_WORDS = 5
+
+--- Where an existing unit is and what it shares with the written one
+const function described(near: Match): string
+    const owner = near.branch
+    const on_branch =
+        if owner == nil then
+            ""
+        elseif owner:endswith(".patch") then
+            ` in the glue patch {owner}`
+        else
+            ` on branch {owner}`
+    const place = `{near.path}:{near.unit.line} {near.unit.name}{on_branch}`
+    if near.relation ~= "Related" or near.how.same >= 0.6 then
+        return `{place} ({math.floor(near.how.same * 100)}% the same)`
+    end
+
+    const words = { for index, word in near.how.words when index <= MAX_WORDS give word }
+    return if #words == 0 then place else `{place} (both use {table.concat(words, ", ")})`
+end
+
+--- What two files of a language can both use
+const SHARED_PLACES: { [languages.Language]: string } = {
+    Cpp = "a header both files can include",
+    Luwu = "a module both files can require",
+    Rust = "a module both files can use",
+}
+
+--- How to get rid of a copy
+const function advice_for_copy(path: string, unit: Unit, closest: Match): string
+    const verb = if unit.kind == "Function" then "Call" else "Use"
+    const library = copies.library_of(closest.path)
+    const written_in = copies.library_of(path)
+    const language: languages.Language = languages.of(path) or "Cpp"
+    const is_cpp = language == "Cpp"
+    if is_cpp and written_in == "Common" and library ~= "Common" then
+        return `If this is the version to share, delete the other copies and include this one there.`
+    end
+    if library == "Common" then
+        return `Common already has it: {verb:casefold()} that one.`
+    end
+    if is_cpp and library ~= written_in then
+        return `{verb} that one. If this file can't include it, move it to a header both can include and {verb:casefold()} it `
+            .. "from both: Common/include/Luau, or Ast/include/Luau when it needs syntax tree types."
+    end
+    return `{verb} that one, or give it a parameter for the difference. If this file can't reach it, move it to {SHARED_PLACES[language]}.`
+end
+
+--- What to do about a copy of code that's only on another branch
+const function advice_for_branch(unit: Unit, closest: Match): string
+    const branch = closest.branch or ""
+    const file = closest.path:match("([^/]+)$") or closest.path
+    const name = copies.bare_name(closest.unit)
+    if name == copies.bare_name(unit) then
+        return `This branch doesn't have it. If you're moving it down from {branch}, keep the name and note that {branch} has to `
+            .. `delete its own when it merges this. If you didn't know about it, read it before you write another one.`
+    end
+    return `This branch can't call it yet. Move "{name}" down with its name and code (it's in {file}) to the lowest branch that `
+        .. `needs it, and call it. {branch} deletes its own when it merges this.`
+end
+
+--- How much of a function with an unchanged name is the same when it's moved
+const MOVED = 0.9
+
+--- Whether the unit has the name of `closest` and nearly the same code. The agent may be moving it to another file.
+const function may_be_moving(unit: Unit, closest: Match): boolean
+    return copies.bare_name(unit) == copies.bare_name(closest.unit) and closest.how.same >= MOVED
+end
+
+--- A function or type that repeats what the project has, and what the agent is told about it
+export class Repeat(
+    const rule: Rule,
+    const path: string,
+    const unit: Unit,
+    const matches: { Match }
+)
+    --- Whether the edit that writes the unit is refused. Code that's moving down from another branch is only mentioned.
+    function is_refused(self): boolean
+        const closest = self.matches[1]
+        const keeps_name = copies.bare_name(self.unit) == copies.bare_name(closest.unit)
+        return self.rule == "copied-code" and not (keeps_name and closest.branch ~= nil)
+    end
+
+    --- The rule, the unit, the code it repeats, and what to do about it
+    function text(self): string
+        const name = self.unit.name
+        const listed = table.concat({ for _, near in self.matches give described(near) }, "; ")
+        const closest = self.matches[1]
+        if self.rule == "copied-code" then
+            if closest.branch then
+                return `[copied-code] "{name}" copies existing code: {listed}. {advice_for_branch(self.unit, closest)}`
+            end
+            if may_be_moving(self.unit, closest) then
+                return `[copied-code] "{name}" is also at {listed}. If you're moving it, delete that one first, then add it here. If not: `
+                    .. advice_for_copy(self.path, self.unit, closest)
+            end
+            return `[copied-code] "{name}" copies existing code: {listed}. {advice_for_copy(self.path, self.unit, closest)}`
+        end
+        if closest.relation == "Inside" then
+            return `[similar-code] "{name}" writes out what {listed} already does. Call it instead.`
+        end
+        return `[similar-code] "{name}" may do the same job as existing code: {listed}. Read it first, then call it or extend it. `
+            .. `If neither fits, put an allow(similar-code) comment above "{name}" saying what the existing code can't do.`
+    end
+
+    --- What the stop hook needs to check the unit again
+    function note(self): advice_text.Written
+        return {
+            path = self.path,
+            text = `{self.unit.kind} {self.unit.name}`,
+            style = self:text(),
+            rule = self.rule,
+        }
+    end
+end
+
+--- How to accept a unit that these rules flag, shown with the findings
+export HOW_TO_ALLOW = "If a second version is right, put `// allow(<rule>): <why>` (`-- allow(<rule>): <why>` in Luwu) right above "
+    .. "it. The reason has to say why the existing code can't be used."
+
+--- Whether a comment on the unit's first line, or right above it, accepts `rule`. Doc comments and attributes can sit between.
+const function is_accepted(lines: { string }, unit: Unit, rule: Rule, language: languages.Language): boolean
+    const marker = languages.COMMENTS[language]
+    const function accepts(number: number): boolean
+        const line = lines[number] or return false
+        return allow.accepts(line, marker, rule) or allow.accepts(line, marker, "copied-code")
+    end
+    for number = allow.first_above(lines, unit.line, marker), unit.line do
+        return true if accepts(number)
+    end
+    return false
+end
+
+--- What `report` breaks in the file holding `lines`, or nil when that's accepted
+const function repeat_in(path: string, report: copies.Report, lines: { string }): Repeat?
+    const closest = report.matches[1] or return nil
+    const rule: Rule = if closest.relation == "Copy" then "copied-code" else "similar-code"
+    const language = languages.of(path) or return nil
+    return nil if is_accepted(lines, report.unit, rule, language)
+
+    const named = {
+        for index, near in report.matches
+        when index <= MAX_NAMED
+        when near.relation == closest.relation
+        give near
+    }
+    return Repeat(rule, path, report.unit, named)
+end
+
+--- What the units written by `change` repeat in `project`. `only` limits the check to the unit on that line.
+export function repeats(change: copies.Change, project: copies.Project, only: number?): { Repeat }
+    const reports = copies.reports(change, project, only)
+    return {} if #reports == 0
+
+    const lines = change.new:split("\n")
+    return {
+        for _, report in reports
+        when const found = repeat_in(change.path, report, lines)
+        give found
+    }
+end
+
+--- What an edit repeats that takes the file at `path` from `old` to `new`. A failure finds nothing. See `project_for`.
+export function added(path: string, old: string, new: string, since: string?): { Repeat }
+    const ran, found = pcall(function(): { Repeat }
+        const project = projects.project_for(path, since) or return {}
+        return repeats(.{ path, old, new }, project)
+    end)
+    return if ran and type(found) == "table" then found else {}
+end
+
+--- Whether the noted unit `text` still repeats other code when the file at `path` holds `content`
+export function still_repeats(path: string, content: string, text: string): boolean
+    const project = projects.project_for(path) or return false
+    for _, unit in project.find(content) when `{unit.kind} {unit.name}` == text do
+        const change = .{ path, old = "", new = content }
+        return true if #repeats(change, project, unit.line) > 0
+    end
+    return false
+end
+
+--- The repeats that refuse an edit, or the ones that don't
+export function answered(found: { Repeat }, is_refused: boolean): { Repeat }
+    return {
+        for _, each in found
+        when each:is_refused() == is_refused
+        give each
+    }
+end
+
+--- What an agent is told about `found`, or nil when there's nothing
+export function advice(found: { Repeat }): string?
+    const listed = { for _, each in found give `{each.path}:{each.unit.line} {each:text()}` }
+    return advice_text.listed("The project already has this code.", listed, HOW_TO_ALLOW)
+end

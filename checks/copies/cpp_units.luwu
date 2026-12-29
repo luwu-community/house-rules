@@ -1,0 +1,613 @@
+--!optimize 2
+-- allow-file(number-list): positions in a file, read once
+--!native
+--[=[
+    Finds the functions, classes, enums, and groups of constants in a C++ file, for `copies.luwu` to compare. It reads
+    tokens, not a syntax tree. A header it can't make sense of is skipped with its body.
+]=]
+-- allow-file(ascii): C++ names, brackets, and keywords are ASCII
+
+const shapes = require("./code_shapes")
+
+type Tokens = shapes.Tokens
+type Unit = shapes.Unit
+
+const KEYWORDS = shapes.word_set([[
+    alignas alignof auto bool break case catch char const constexpr const_cast continue decltype default delete do double
+    dynamic_cast else enum explicit extern false float for friend goto if inline int long mutable namespace new noexcept
+    nullptr operator override private protected public register reinterpret_cast return short signed sizeof static
+    static_assert static_cast struct switch template this throw true try typedef typename union unsigned using virtual void
+    volatile while final
+]])
+
+--- Keywords that can't end a type. A name after one isn't being declared.
+const NOT_A_TYPE = shapes.word_set([[
+    return case goto new delete throw else do sizeof typename class struct enum namespace using operator public private
+    protected template break continue if while for switch
+]])
+
+--- Words with no meaning for what a function does
+const SKIPPED = shapes.word_set("const static inline constexpr LUAU_NOINLINE LUAU_FORCEINLINE")
+
+--- The end of the preprocessor line that starts at `from`. A `\` at the end of a line continues it.
+const function directive_end(source: string, from: number): number
+    local position = from
+    while true do
+        const stop = string.find(source, "\n", position, true) or return #source
+        const before = string.byte(source, stop - 1)
+        const continues = before == 92 or (before == 13 and string.byte(source, stop - 2) == 92)
+        return stop - 1 if not continues
+
+        position = stop + 1
+    end
+end
+
+const function count_lines(source: string, from: number, to: number): number
+    local count = 0
+    local position = from
+    while true do
+        const stop = string.find(source, "\n", position, true) or return count
+        return count if stop > to
+
+        count += 1
+        position = stop + 1
+    end
+end
+
+--- The end of the raw string whose `R"` starts at `from`
+const function raw_string_end(source: string, from: number): number
+    const _, opened, tag = string.find(source, "^R\"([^%(]*)%(", from)
+    return from if not opened or not tag
+
+    const _, last = string.find(source, `){tag}"`, opened, true)
+    return last or #source
+end
+
+--- The end of the string or character literal whose quote is at `from`
+const function quoted_end(source: string, from: number, quote: string): number
+    local position = from + 1
+    while true do
+        const at = string.find(source, `[\\\n{quote}]`, position) or return #source
+        const byte = string.byte(source, at)
+        if byte == 92 then
+            position = at + 2
+        elseif byte == 10 then
+            return at - 1
+        else
+            return at
+        end
+    end
+end
+
+--- Splits C++ into tokens. Comments are left out. A preprocessor line is kept only when it's a condition.
+export function tokenize(source: string, first_line: number?): Tokens
+    const text: { string } = {}
+    const at: { number } = {}
+    const lines: { number } = {}
+    local count = 0
+    local position = 1
+    local line = first_line or 1
+    const size = #source
+    while position <= size do
+        const byte = string.byte(source, position)
+        if byte == 10 then
+            line += 1
+            position += 1
+            continue
+        end
+        if byte == 32 or byte == 9 or byte == 13 then
+            const _, last = string.find(source, "^[ \t\r]+", position)
+            position = (last or position) + 1
+            continue
+        end
+
+        const following = string.byte(source, position + 1)
+        if byte == 47 and following == 47 then
+            position = string.find(source, "\n", position, true) or size + 1
+            continue
+        end
+        if byte == 47 and following == 42 then
+            const _, closed = string.find(source, "*/", position + 2, true)
+            const last = closed or size
+            line += count_lines(source, position, last)
+            position = last + 1
+            continue
+        end
+
+        local last = position
+        local token = ""
+        const is_name =
+            (byte >= 97 and byte <= 122)
+            or (byte >= 65 and byte <= 90)
+            or byte == 95
+        if byte == 35 then
+            last = directive_end(source, position)
+            const word = string.match(source, "^#%s*(%l+)", position)
+            const started_at = line
+            line += count_lines(source, position, last)
+            position = last + 1
+            if word is "if" | "ifdef" | "ifndef" | "else" | "elif" | "endif" then
+                count += 1
+                text[count] = if word is "else" | "elif" then "#else" elseif word == "endif" then "#endif" else "#if"
+                at[count] = last
+                lines[count] = started_at
+            end
+            continue
+        elseif byte == 82 and following == 34 then
+            last = raw_string_end(source, position)
+        elseif is_name then
+            const _, stop = string.find(source, "^[%w_]+", position)
+            last = stop or position
+        elseif byte >= 48 and byte <= 57 then
+            const _, stop = string.find(source, "^[%w_%.']+", position)
+            last = stop or position
+        elseif byte == 34 then
+            last = quoted_end(source, position, "\"")
+        elseif byte == 39 then
+            last = quoted_end(source, position, "'")
+        elseif (byte == 58 and following == 58) or (byte == 45 and following == 62) then
+            last = position + 1
+        end
+        token = string.sub(source, position, last)
+        count += 1
+        text[count] = token
+        at[count] = position
+        lines[count] = line
+        if byte == 82 and last > position then
+            line += count_lines(source, position, last)
+        end
+        position = last + 1
+    end
+    return .{ text, at, line = lines }
+end
+
+--- The index of the bracket that closes the one at `open`. The other side of an `#else` doesn't count twice.
+const function closing(text: { string }, open: number, opener: string, closer: string): number
+    local depth = 0
+    local saved: { number } = {}
+    for index = open, #text do
+        const token = text[index]
+        if token == opener then
+            depth += 1
+        elseif token == closer then
+            depth -= 1
+            if depth <= 0 then
+                return index
+            end
+        elseif token == "#if" then
+            table.insert(saved, depth)
+        elseif token == "#else" then
+            depth = saved[#saved] or depth
+        elseif token == "#endif" then
+            table.remove(saved)
+        end
+    end
+    return #text
+end
+
+const function is_name(token: string?): boolean
+    return token ~= nil and string.find(token, "^[%a_]") ~= nil and not KEYWORDS[token]
+end
+
+--- The index after a `template<...>` that starts at `from`, or `from`
+const function after_template(text: { string }, from: number, last: number): number
+    local index = from
+    while text[index] == "template" and text[index + 1] == "<" do
+        local depth = 0
+        for each = index + 1, last do
+            const token = text[each]
+            if token == "<" then
+                depth += 1
+            elseif token == ">" then
+                depth -= 1
+            end
+            index = each + 1
+            break if depth == 0
+        end
+    end
+    return index
+end
+
+--- Names in front of a `(` that aren't a function's
+const NOT_FUNCTIONS: { [string]: true? } = {
+    alignas = true,
+    __attribute__ = true,
+    __declspec = true,
+    TEST_CASE = true,
+    TEST_CASE_FIXTURE = true,
+    defined = true,
+}
+
+type Header = {
+    name: string,
+    --- the indices of the parentheses around its parameters
+    open: number,
+    close: number,
+}
+
+--- The function header in the tokens from `first` to `last`, or nil when they start another kind of block
+const function read_header(text: { string }, first: number, last: number): Header?
+    local index = after_template(text, first, last)
+    while index <= last do
+        const token = text[index]
+        return nil if token is "=" | "enum" | "namespace"
+
+        if token == "operator" then
+            -- `operator()` has a pair of parentheses in its name
+            local open = index + 1
+            if text[open] == "(" then
+                open += 2
+            end
+            while open <= last and text[open] ~= "(" do
+                open += 1
+            end
+            return nil if open > last
+
+            const name = table.concat(text, "", index, open - 1)
+            return .{ name, open, close = closing(text, open, "(", ")") }
+        end
+        if token == "(" then
+            const before = text[index - 1]
+            if index > first and is_name(before) and not NOT_FUNCTIONS[before] then
+                local name = before
+                local start = index - 2
+                if text[start] == "~" then
+                    name = `~{name}`
+                    start -= 1
+                end
+                while text[start] == "::" and is_name(text[start - 1]) do
+                    if text[start - 1] ~= "Luau" then
+                        name = `{text[start - 1]}::{name}`
+                    end
+                    start -= 2
+                end
+                return .{ name, open = index, close = closing(text, index, "(", ")") }
+            end
+            index = closing(text, index, "(", ")")
+        end
+        index += 1
+    end
+    return nil
+end
+
+--- The names that the tokens from `first` to `last` declare: parameters, locals, and loop variables
+const function local_names(text: { string }, first: number, last: number): { [string]: true? }
+    const found: { [string]: true? } = {}
+    const seen: { [string]: true? } = {}
+    for index = first + 1, last - 1 do
+        const token = text[index]
+        if token == "[" and text[index - 1] is "auto" | "&" and is_name(text[index + 1]) then
+            -- a structured binding
+            local each = index + 1
+            while each < last and text[each] ~= "]" do
+                if is_name(text[each]) then
+                    found[text[each]] = true
+                end
+                each += 1
+            end
+            continue
+        end
+        continue if seen[token] or not is_name(token)
+
+        seen[token] = true
+        const before = text[index - 1]
+        const after = text[index + 1]
+        const follows_type =
+            before is "&" | "*" | ">" | "auto" | "int" | "bool" | "char" | "double" | "float" | "long" | "unsigned"
+            or (before == "const" and text[index - 2] is "*" | "&")
+            or (is_name(before) and not NOT_A_TYPE[before])
+        const ends_declarator = after is "=" | ";" | ":" | "," | ")" | "(" | "{" | "["
+        if follows_type and ends_declarator then
+            found[token] = true
+        end
+    end
+    return found
+end
+
+--- The tokens from `first` to `last` that say what code does. Namespaces of ours and the standard library's are left out.
+const function meaningful(text: { string }, first: number, last: number): { string }
+    const found: { string } = {}
+    local count = 0
+    for index = first, last do
+        const token = text[index]
+        const is_namespace = token is "Luau" | "std" and text[index + 1] == "::"
+        const follows_namespace = token == "::" and text[index - 1] is "Luau" | "std"
+        continue if SKIPPED[token] or is_namespace or follows_namespace or string.byte(token, 1) == 35
+
+        count += 1
+        found[count] = token
+    end
+    return found
+end
+
+--- The index after the attributes, access labels, and macros in front of a header
+const function header_start(text: { string }, from: number, index: number): number
+    local start = from
+    while start < index do
+        const following = text[start + 1]
+        const is_macro = following == "(" and string.find(text[start], "^[%u%d_]+$") ~= nil
+        if text[start] is "public" | "private" | "protected" and following == ":" then
+            start += 2
+        elseif is_macro then
+            start = closing(text, start + 1, "(", ")") + 1
+        elseif string.byte(text[start], 1) == 35 then
+            start += 1
+        else
+            break
+        end
+    end
+    return start
+end
+
+--- The name of the class, struct, or union in the header from `first` to `last`, or nil for another scope
+const function class_name(text: { string }, first: number, last: number): string?
+    local start = after_template(text, first, last)
+    if text[start] == "typedef" then
+        start += 1
+    end
+    return nil if not (text[start] is "class" | "struct" | "union")
+
+    local name: string? = nil
+    for index = start + 1, last do
+        const token = text[index]
+        break if token == ":"
+        if is_name(token) and token ~= "final" then
+            name = token
+        end
+    end
+    return name
+end
+
+--- Whether the `{` at `index` starts a member's value in a constructor's list, like the first brace of `A() : b{1} {}`
+const function is_member_value(text: { string }, header: Header, index: number): boolean
+    local in_list = false
+    for each = header.close + 1, index - 1 do
+        in_list = in_list or text[each] == ":"
+    end
+    return in_list and is_name(text[index - 1])
+end
+
+--- The index right after the `(...)`, `[...]`, `{...}`, or `<...>` that opens at `index`
+const function after_brackets(text: { string }, index: number, last: number): number
+    const opener = text[index]
+    if opener == "<" then
+        local depth = 0
+        for each = index, last do
+            const token = text[each]
+            if token == "<" then
+                depth += 1
+            elseif token == ">" then
+                depth -= 1
+                if depth == 0 then
+                    return each + 1
+                end
+            end
+        end
+        return index + 1
+    end
+    const closer = if opener == "(" then ")" elseif opener == "[" then "]" else "}"
+    return closing(text, index, opener, closer) + 1
+end
+
+--- Words a member that isn't a field starts with
+const NOT_FIELDS = shapes.word_set("using typedef friend static_assert template operator explicit virtual static")
+--- Words that can come before a type's name
+const TYPE_KEYWORDS = shapes.word_set("struct class union enum")
+
+type Field = {
+    name: string,
+    type: string,
+}
+
+--- The field declared by the tokens from `first` to `last`, or nil when they declare something else
+const function read_field(text: { string }, first: number, last: number): Field?
+    return nil if NOT_FIELDS[text[first]]
+
+    -- `struct Proto* p` is a field. `struct Proto;` declares a type.
+    const has_keyword = TYPE_KEYWORDS[text[first]] == true
+    while TYPE_KEYWORDS[text[first]] do
+        first += 1
+    end
+
+    local name: string? = nil
+    local name_at = first
+    local index = first
+    while index <= last do
+        const token = text[index]
+        if token == "(" then
+            -- the only field with a parenthesis here is a function pointer, `int (*call)(int)`
+            const pointed = text[index + 2]
+            const is_pointer = text[index + 1] == "*" and is_name(pointed) and text[index + 3] is ")" | "["
+            return nil if not is_pointer
+
+            name = pointed
+            name_at = index
+            break
+        end
+        return nil if has_keyword and token == "{"
+        break if token is "=" | "{" | "[" | ":"
+        if token == "<" then
+            index = after_brackets(text, index, last)
+            continue
+        end
+        if is_name(token) then
+            name = token
+            name_at = index
+        end
+        index += 1
+    end
+    return nil if name == nil or name_at == first
+    return .{ name, type = table.concat(meaningful(text, first, name_at - 1), " ") }
+end
+
+--- The fields in the class whose braces are at `open` and `last`, and the type of each
+const function read_fields(tokens: Tokens, open: number, last: number): ({ shapes.Field }, { string })
+    const text = tokens.text
+    const fields: { shapes.Field } = {}
+    const types: { string } = {}
+    local start = open + 1
+    local index = start
+    while index < last do
+        const token = text[index]
+        if token == ";" then
+            start = header_start(text, start, index)
+            if const field = read_field(text, start, index - 1) then
+                table.insert(fields, {
+                    name = field.name,
+                    line = tokens.line[index],
+                })
+                table.insert(types, field.type)
+            end
+            index += 1
+            start = index
+        elseif token == "{" then
+            index = after_brackets(text, index, last)
+            -- a function's body ends the member but a field's value has `;` after it
+            if text[index] ~= ";" and text[index] ~= "," then
+                start = index
+            end
+        elseif token == "(" then
+            index = after_brackets(text, index, last)
+        else
+            index += 1
+        end
+    end
+    return fields, types
+end
+
+--- The shape of the enum whose braces are at `open` and `last`, or nil when it has too few names to compare
+const function read_enum(text: { string }, open: number, last: number): shapes.Shape?
+    const names: { string } = {}
+    local index = open + 1
+    while index < last do
+        if is_name(text[index]) and text[index - 1] is "{" | "," | "#if" | "#else" | "#endif" then
+            table.insert(names, text[index])
+        end
+        index = if text[index] is "(" | "{" then after_brackets(text, index, last) else index + 1
+    end
+    return if #names >= 3 then shapes.of_names(names) else nil
+end
+
+type Constants = {
+    names: { string },
+    first: number,
+    last: number,
+    line: number,
+    last_line: number,
+}
+
+--- The groups of `#define`d numbers in `source` whose names start the same, like `LBC_CLASSMEMBER_*`
+const function read_constants(source: string, first_line: number, found: { Unit })
+    const groups: { [string]: Constants? } = {}
+    local position = 1
+    local line = first_line
+    while true do
+        const at, stop, name, value = string.find(source, "#define ([%u][%w_]*) +([^\n]*)", position)
+        break if not at or not stop or not name or not value
+
+        line += count_lines(source, position, at)
+        position = stop + 1
+        const prefix = string.match(name, "^(.+_)[^_]+$")
+        const is_number = string.find(value, "^[%(%d]") ~= nil
+        continue if not prefix or not is_number
+
+        const group = groups[prefix] or .{ names = {}, first = at, last = stop, line, last_line = line }
+        table.insert(group.names, name)
+        group.last = stop
+        group.last_line = line
+        groups[prefix] = group
+    end
+    for prefix, group in groups when #group.names >= 3 do
+        table.insert(found, {
+            kind = "Names",
+            name = `{prefix}*`,
+            line = group.line,
+            last_line = group.last_line,
+            from = group.first,
+            to = group.last,
+            shape = shapes.of_names(group.names),
+        })
+    end
+end
+
+--- Every function with a body, class, enum, and group of constants in `source`. `line` is the number of its first line.
+export function find(source: string, first_line: number?): { Unit }
+    const tokens = tokenize(source, first_line)
+    const text = tokens.text
+    const found: { Unit } = {}
+    -- the names of the classes around the current token, "" for another scope
+    const scopes: { string } = {}
+
+    const function add(kind: shapes.Kind, name: string, first: number, last: number, shape: shapes.Shape?, fields: { shapes.Field }?)
+        return if shape == nil
+
+        const owner = scopes[#scopes] or ""
+        table.insert(found, {
+            kind = kind,
+            name = if owner ~= "" then `{owner}::{name}` else name,
+            line = tokens.line[first],
+            last_line = tokens.line[last],
+            from = tokens.at[first],
+            to = tokens.at[last],
+            shape = shape,
+            fields = fields,
+        })
+    end
+
+    local start = 1
+    local index = 1
+    while index <= #text do
+        const token = text[index]
+        if token == ";" then
+            start = index + 1
+        elseif token == "}" then
+            table.remove(scopes)
+            start = index + 1
+        elseif token == "{" then
+            const first = header_start(text, start, index)
+            const header = read_header(text, first, index - 1)
+            const last = closing(text, index, "{", "}")
+            if header == nil then
+                const owner = class_name(text, first, index - 1)
+                const opens_scope =
+                    owner ~= nil
+                    or text[first] is "namespace" | "extern"
+                    or (text[first] == "inline" and text[first + 1] == "namespace")
+                if owner then
+                    const fields, types = read_fields(tokens, index, last)
+                    const names = { for _, field in fields give field.name }
+                    -- one field is too little to compare
+                    const shape = if #names >= 2 then shapes.of_record(names, types) else nil
+                    add("Record", owner, first, last, shape, fields)
+                elseif text[first] == "enum" or text[first] == "typedef" and text[first + 1] == "enum" then
+                    local name = text[first + 1]
+                    if name is "class" | "struct" then
+                        name = text[first + 2]
+                    end
+                    name = if is_name(name) then name else text[last + 1] or ""
+                    add("Names", name, first, last, read_enum(text, index, last))
+                end
+                if opens_scope then
+                    table.insert(scopes, owner or "")
+                    start = index + 1
+                else
+                    -- an enum or an initializer
+                    index = last
+                end
+            elseif is_member_value(text, header, index) then
+                index = last
+            else
+                const locals = local_names(text, header.open, last)
+                const reading: shapes.Reading = .{ locals, keywords = KEYWORDS }
+                const signature = meaningful(text, header.open + 1, header.close - 1)
+                const body = meaningful(text, index + 1, last - 1)
+                add("Function", header.name, first, last, shapes.of_function(signature, body, reading))
+                index = last
+                start = index + 1
+            end
+        end
+        index += 1
+    end
+    read_constants(source, first_line or 1, found)
+    return found
+end

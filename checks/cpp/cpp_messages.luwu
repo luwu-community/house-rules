@@ -1,0 +1,96 @@
+--[=[
+    Finds the messages in C++ that a person reads when something is wrong: the strings given to a call that raises,
+    reports, or warns. Text for the authors of Luwu, like an assert's, isn't one.
+]=]
+-- allow-file(ascii): C++ names and format strings, not prose
+const cpp_units = require("@checks/copies/cpp_units")
+
+--- A message and the line it starts on
+export type Message = {
+    --- the message as written. The parts of a split string are joined.
+    text: string,
+    line: number,
+}
+
+--- Messages with fewer words than this, like "table overflow", are common phrases
+const FEWEST_WORDS = 3
+
+--- What the name of a call that shows a message contains, in lower case
+const SHOWS_MESSAGES = { "error", "raise", "report", "fail", "warn", "argcheck" }
+--- Calls whose message only the authors of Luwu see
+const INTERNAL = { "assert", "internalcompilererror", "check_" }
+
+--- Whether `name`, the word in front of a bracket, is a call that shows a person the string in it
+const function shows_messages(name: string): boolean
+    const lower = name:casefold()
+    for _, word in INTERNAL when lower:contains(word) do
+        return false
+    end
+    for _, word in SHOWS_MESSAGES when lower:contains(word) do
+        return true
+    end
+    return false
+end
+
+--- A format like `%s` or `%.*s`
+const FORMAT = "%%[%-+ #%d%.%*]*l*%a"
+
+const function count_words(text: string): number
+    const plain = text:gsub(FORMAT, " ")
+    const _, count = plain:gsub("%a%a+", "")
+    return count
+end
+
+--- The same text for every spelling of one message. Formats, letter case, and spacing can differ.
+export function key_of(text: string): string
+    return text
+        :gsub(FORMAT, "%%")
+        :gsub("%s+", " ")
+        :casefold()
+        :trim()
+end
+
+--- Every message in `source`, whose first line is number `first_line`
+export function find(source: string, first_line: number?): { Message }
+    const tokens = cpp_units.tokenize(source, first_line)
+    const text = tokens.text
+    const found: { Message } = {}
+    -- whether the code at each open bracket is inside a call that shows messages
+    const open: { boolean } = {}
+    local index = 1
+    while index <= #text do
+        const token = text[index]
+        if token is "(" | "{" then
+            const before = text[index - 1] or ""
+            -- a block or a lambda's body inside a call isn't the call's message
+            const starts_block = token == "{" and before is ")" | ";" | "{" | "}" | "else"
+            table.insert(open, not starts_block and (open[#open] == true or shows_messages(before)))
+        elseif token is ")" | "}" then
+            table.remove(open)
+        elseif token:startswith("\"") and open[#open] then
+            const line = tokens.line[index]
+            const parts = { token:sub(2, -2) }
+            while (text[index + 1] or ""):startswith("\"") do
+                index += 1
+                table.insert(parts, text[index]:sub(2, -2))
+            end
+            const message = table.concat(parts)
+            if count_words(message) >= FEWEST_WORDS then
+                table.insert(found, .{ text = message, line })
+            end
+        end
+        index += 1
+    end
+    return found
+end
+
+--- The part of `text` to search files for: the start of its longest run with no format or escape in it
+export function search_text(text: string): string
+    const LONGEST = 40
+    local longest = ""
+    const split = text:gsub(FORMAT, "\0")
+    for run in split:gmatch("[^%z\\]+") when #run > #longest do
+        longest = run
+    end
+    return longest:sub(1, LONGEST)
+end

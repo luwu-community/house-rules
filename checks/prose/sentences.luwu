@@ -1,0 +1,88 @@
+--[=[
+    Splits prose into sentences and words. Words come from `collections.Text` and follow Unicode. A Lua pattern reads bytes and
+    `%a` only knows ASCII.
+]=]
+
+--- Curly and full-width punctuation, mapped to the ASCII spelling that the rules look for
+const SPELLINGS: { [string]: string? } = {
+    ["’"] = "'",
+    ["‘"] = "'",
+    ["“"] = "\"",
+    ["”"] = "\"",
+    ["…"] = ".",
+    ["。"] = ".",
+    ["！"] = "!",
+    ["？"] = "?",
+    ["，"] = ",",
+    ["；"] = ";",
+}
+
+--- `text` with curly and full-width punctuation spelled in ASCII
+export function normalized(text: string): string
+    local result = text
+    for from, to in SPELLINGS do
+        result = result:replace(from, to)
+    end
+    return result
+end
+
+--- `text` with every code span replaced by a placeholder word, to ignore punctuation inside code
+export function without_code(text: string): string
+    return (text:gsub("`[^`]*`", "CODE"))
+end
+
+--[=[
+    `text` with code spans and double-quoted spans replaced by placeholder words. A quoted phrase is mentioned, not used:
+    `don't write "keeps its"` names a banned phrase without writing it.
+]=]
+export function without_mentions(text: string): string
+    return (without_code(text):gsub("\"[^\"]*\"", "QUOTE"))
+end
+
+--- The sentences in `text` once placeholders replace its code spans and quoted phrases
+export function split(text: string): { string }
+    return {
+        for sentence in without_mentions(normalized(text)):gmatch("[^%.!?]+[%.!?]?")
+        when sentence:trim() ~= ""
+        give sentence:trim()
+    }
+end
+
+--- The words of `text` in order, as written
+export function words(text: string): { string }
+    return {
+        for _, word in collections.Text(normalized(text)):words()
+        give tostring(word)
+    }
+end
+
+--- The words of `text` in order, lowercased
+export function lowercase_words(text: string): { string }
+    return words(text:lowercase())
+end
+
+--- The words of `text` lowercased, contractions cut to their first part ("it's" and "they'd" give "it" and "they")
+export function stems(text: string): { string }
+    return {
+        for _, word in lowercase_words(text)
+        give (word:gsub("'.*$", ""))
+    }
+end
+
+--- The words of one part of a sentence, in order
+export type Words = { string }
+
+--- The words of each part of `sentence` that follows a comma
+export function after_commas(sentence: string): { Words }
+    const parts = normalized(sentence):split(",")
+    return {
+        for index, part in parts
+        when index > 1
+        give lowercase_words(part)
+    }
+end
+
+--- The number of words in `sentence`
+export function word_count(sentence: string): number
+    return #words(sentence)
+end

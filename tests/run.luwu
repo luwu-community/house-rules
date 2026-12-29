@@ -1,0 +1,518 @@
+--[=[
+    `seal tests/run.luwu`: every rule flags its example, and good prose passes
+]=]
+const fs = require("@std/fs")
+const prose = require("@checks/prose/prose")
+const rules = require("@checks/prose/rules")
+const native = require("@checks/prose/native")
+const comment_style = require("@checks/code/comment_style")
+const code_lint = require("@checks/code/code_lint")
+const code_rules = require("@checks/code/code_rules")
+const config = require("@checks/shared/config")
+const cpp_lint = require("@checks/cpp/cpp_lint")
+const cpp_rules = require("@checks/cpp/cpp_rules")
+
+const BADLY_COMMENTED = "--! A module header\n--!strict\n--- One line of docs\nconst a = 1\n--- A doc comment\n--- on two lines\n--[=[\n    --- not a doc comment\n    --- in a block\n]=]\n"
+const comment_problems = comment_style.problems(BADLY_COMMENTED)
+assert(#comment_problems == 2, `expected 2 comment problems, got {#comment_problems}`)
+assert(comment_problems[1].first == 1 and comment_problems[2].first == 5, "the wrong comments were flagged")
+
+const CPP = [=[
+    // report("this comment is not a message at all");
+    luaL_error(L, "cannot resize the '%s' buffer because it is frozen", name);
+    // TODO: replace with Error.ReadOnly in try-expressions
+    luaL_error(L, "the table is frozen");
+]=]
+const messages = native.messages(CPP)
+assert(messages[1].text == "cannot resize the `code` buffer because it is frozen", "the message wasn't read")
+const raises = native.untracked_raises(CPP, "VmOnly")
+assert(#raises == 1, "one call has no TODO comment")
+assert(#native.untracked_raises(CPP, "Pushed") == 2, "a TODO comment was accepted in a tree with `lua_pusherror`")
+const ACCEPTED_RAISE = "    // allow(structured-error): runs before the error classes exist\n    luaL_error(L, \"no state\");"
+assert(#native.untracked_raises(ACCEPTED_RAISE, "Pushed") == 0, "an accepted call was counted")
+assert(native.raise_advice("a.cpp", { "luaL_error(L)" }, "Pushed"):contains("lua_pusherror(L, LUA_ERROR_"), "the advice doesn't name the call")
+for _, message in {
+    "'return' can't be a value here: it would always leave before the expression around it finishes. A 'return' can be a value after 'or' or 'and' and in if and match arms; elsewhere write 'do return ...'",
+    "Move this type pack to the end of the bundle type; it holds the rest of the positions, so nothing can follow it",
+} do
+    assert(#prose.problems("bad", message, "Error") > 0, `a bad error passed: {message}`)
+end
+-- a doc may name a banned phrase in quotes: the gate reads a quoted phrase as mentioned, not used
+const mentioned = "Don't write \"the parser keeps its children\" or \u{201C}a trait lists its traits\u{201D} in docs."
+assert(#prose.problems("mentioned", mentioned, "Note") == 0, table.concat(prose.problems("mentioned", mentioned, "Note"), "\n"))
+assert(#prose.problems("used", "The parser keeps its children.", "Note") > 0, "a phrase used outside quotes passed")
+
+const fine = "Did you mean `is none`? Prefix with `is` to check for none, because `none` can't name a variable."
+assert(#prose.problems("fine", fine, "Error") == 0, table.concat(prose.problems("fine", fine, "Error"), "\n"))
+for _, message in {
+    "Did you mean 'if (try foo())? then'? 'try foo()' is always truthy.",
+    "Did you mean 'if not (try foo())? then'? 'not try foo()' is always false.",
+    "Did you mean 'if (try foo())? then'?",
+    "Unknown comment directive 'struct'. Did you mean 'strict'?",
+} do
+    const problems = prose.problems("suggestion", message, "Error")
+    assert(#problems == 0, table.concat(problems, "\n"))
+end
+const SUGGESTIONS = [=[
+    // upstream says "Did you mean to use a dot?"
+    report(start, "Unexpected '&&'; did you mean 'and'?"); // the quick fix is above
+    return name + ". Did you mean '" + other + "'?";
+    // prose: user's wording
+    emitWarning(*context, code, location, "Did you mean '%s'?", fixed.c_str());
+    report(start, "Unexpected '&&'");
+]=]
+const suggested = native.suggestions(SUGGESTIONS)
+assert(#suggested == 3, `found {#suggested} suggestions instead of 3`)
+const FIXED = [=[
+    // prose: quick fix added
+    report(current.location, "Did you mean '%s implements %s'?", name, trait);
+    addListTraitFix(current, start, listKeyword);
+]=]
+assert(#native.suggestions(FIXED) == 0, "a suggestion marked as having its quick fix was flagged")
+const UNMARKED = [=[
+    report(current.location, "Did you mean '%s implements %s'?", name, trait);
+    addListTraitFix(current, start, listKeyword);
+]=]
+assert(#native.suggestions(UNMARKED) == 1, "a suggestion without the quick fix comment passed")
+const DICTATED = [=[
+    // prose: user's wording
+    report(location, "it is what the user asked for, so it stays");
+]=]
+assert(#native.messages(DICTATED) == 0, "dictated wording was read")
+assert(#native.untracked_raises("    luaG_runerror(L, \"x\");", "Missing") == 1, "runerror wasn't counted")
+assert(#native.added_raises(raises, raises) == 0, "a kept call counted as added")
+assert(#native.added_raises({}, raises) == 1, "a new call wasn't counted")
+
+for _, rule in rules.RULES do
+    const flagged = #rule:problems("example", rule.example, rule:example_kind()) > 0
+    assert(flagged, `the rule {rule.name} doesn't flag "{rule.example}"`)
+end
+
+const TABLE = "| Option | Files |\n|---|---|\n| `a` | files by us, or by other people |\n| `b` | types, or files and folders |"
+const table_problems = prose.document_problems("table", TABLE, "Note")
+assert(#table_problems == 0, `two table cells were read as one sentence: {table.concat(table_problems, "\n")}`)
+assert(
+    #prose.document_problems("table", "| A | B |\n|---|---|\n| one | a parser, a linter and a formatter |", "Note") == 1,
+    "a table cell wasn't checked"
+)
+
+type Good = { text: string, kind: prose.Kind }
+
+const GOOD: { Good } = {
+    {
+        text = "Added a check to `luaH_resizearray` that raises an error past the size limit.",
+        kind = "Fix",
+    },
+    {
+        text = "`lua_newobject` read the class from a stale stack slot.",
+        kind = "Bug",
+    },
+    {
+        text = "You can destructure loop variables in `for` loops.",
+        kind = "Note",
+    },
+    {
+        text = "Lists such as `a, which b` in code are ignored.",
+        kind = "Note",
+    },
+}
+for _, good in GOOD do
+    const found = prose.problems("good", good.text, good.kind)
+    assert(#found == 0, `"{good.text}" was flagged: {table.concat(found, "; ")}`)
+end
+
+assert(#prose.problems("fix", "Checks the size.", "Fix") > 0, "a fix in the present tense passed")
+assert(#prose.problems("bug", "It crashed.", "Bug") > 0, "a bug that names no code passed")
+assert(#prose.problems("data", "The table clears the old constant.", "Bug") > 0, "data acting passed")
+const function opens_undefined(text: string): boolean
+    local flagged = false
+    for _, problem in prose.problems("opener", text, "Note") when problem:contains("[undefined-opener]") do
+        flagged = true
+    end
+    return flagged
+end
+
+assert(opens_undefined("It failed to build."), "an opening \"It\" passed")
+assert(opens_undefined("This breaks the loader."), "an opening \"This breaks\" passed")
+assert(not opens_undefined("The loader failed. It now checks the header."), "a later \"It\" was flagged")
+assert(not opens_undefined("This class is private."), "\"This class\" was flagged")
+assert(not opens_undefined("This release adds classes."), "\"This release\" was flagged")
+assert(
+    not opens_undefined("This is a regularly scheduled security audit from the agent with fixes for the parser."),
+    "a sentence that introduces its text was flagged"
+)
+assert(opens_undefined("This is a problem for every reader."), "an opening \"This is a problem\" passed")
+assert(opens_undefined("This is a crash in the audit."), "a noun after the phrase counted as its subject")
+assert(opens_undefined("This is slow."), "an opening \"This is slow\" passed")
+assert(#prose.problems("keyword", "You can mark a field own to give each class a copy.", "Note") == 0, "the own keyword was flagged")
+assert(#prose.problems("short", "The loader failed because the header was short.", "Note") == 0, "a short because was flagged")
+assert(#prose.problems("short", "It was slow, because the cache was cold.", "Note") == 1, "only the opener should flag")
+assert(#prose.paragraph_problems("list", "- one\n- two") == 1, "a list passed as a paragraph")
+--- The rule names flagged in `text`
+const function flags(text: string, kind: prose.Kind): { [string]: true? }
+    return {
+        for _, problem in prose.problems("unicode", text, kind)
+        give [problem:match("%[([^%]]+)%]") or "?"] = true
+    }
+end
+
+assert(not flags("L'élit reste ici.", "Error")["error-pronoun"], "\"it\" was found inside \"élit\"")
+assert(not flags("Ωit and itμ are names.", "Error")["error-pronoun"], "\"it\" was found inside a longer word")
+assert(flags("The class’s own methods run.", "Note")["possessive-own"], "a curly apostrophe hid a possessive")
+assert(flags("The table is frozen，so writes fail。", "Note")["comma-so"], "full-width punctuation hid an add-on")
+assert(flags("Café opens early。It closes late。", "Note")["undefined-opener"] == nil, "a later opener was flagged")
+assert(flags("Ça marche… and then it stops, making noise.", "Note")["comma-ing"], "an ellipsis hid an add-on")
+assert(not flags("The tool reads classes, traits, and its enums.", "Note")["comma-and-clause"], "a list was flagged")
+assert(not flags("The tool reads classes, traits, and enums.", "Note")["oxford-comma"], "a serial comma was flagged")
+assert(flags("In Luau, the file loads, and nothing checks it.", "Error")["comma-and-clause"], "an add-on passed")
+-- clear sentences that got worse when an agent split them with full stops
+for _, joined in {
+    "The setting is false, and false is a perfectly good answer, but `or` only looks at truthiness.",
+    "The program can't do anything sensible about that while it runs, because the code itself is wrong and a person has to fix it.",
+    "You don't have to rewrite your old code, because `pcall` and `xpcall` work as they do in Luau.",
+    "The second arm wants the whole error for its message, and `err is` gives the error a name.",
+} do
+    const problems = prose.problems("joined", joined, "Note")
+    assert(#problems == 0, `a clear joined sentence was flagged: {problems[1]}`)
+end
+assert(flags("The file loads, but the header is old, so the loader stops, because the versions differ.", "Note")["run-on"], "a run-on passed")
+assert(not flags("The build reads files, folders, and links, so the list is long.", "Note")["run-on"], "a list counted as joined clauses")
+assert(flags("The pass runs, and it frees the list.", "Note")["comma-and-it"], "a vague \"it\" passed")
+assert(flags("Both hold a document. That lets a tool read the file.", "Note")["split-add-on"], "a cut-off clause passed")
+assert(not flags("Methods are shared. That makes a call on the class work.", "Note")["split-add-on"], "an opener the user kept was flagged")
+assert(not flags("If the build fails, fix it and retry.", "Note")["oxford-comma"], "a clause was read as a list")
+assert(not flags("The bytes of an external buffer live in host memory.", "Note")["lives-in"], "real storage was flagged")
+assert(flags("`[Health]` opens the declaration and `[math.max]` opens the docs.", "Note")["paired-code-examples"], "paired examples passed")
+assert(not flags("Click `[Health]` to open the trait or `[math.max]` to open the docs.", "Note")["paired-code-examples"], "an imperative was flagged")
+assert(not flags("A host gives scripts its own objects.", "Note")["its-own"], "giving its own things was flagged")
+assert(not flags("A file is Luwu unless its name ends in `.luau`.", "Note")["verbs-its"], "\"unless its\" was flagged")
+assert(not flags("The check reads every file across its folders.", "Note")["verbs-its"], "\"across its\" was flagged")
+assert(flags("The loader reads its files.", "Note")["verbs-its"], "a verb before \"its\" passed")
+assert(not flags("Luwu prints large types by name instead of expanding them.", "Note")["trailing-them"], "expanding them was flagged")
+assert(not flags("The language has many features, including classes and traits.", "Note")["oxford-comma"], "a pair after including was flagged")
+assert(flags("See the library, including maps, sets and lists.", "Note")["oxford-comma"], "a list after including passed")
+assert(not flags("The page covers its branches, building and testing it, and contributing.", "Note")["oxford-comma"], "oxford-comma")
+assert(not flags("Because nil leaves it out, you can skip one argument and pass the next.", "Note")["oxford-comma"], "oxford-comma")
+assert(not flags("Scripts, like the build script and its installer, run on seal.", "Note")["oxford-comma"], "oxford-comma")
+assert(flags("After you edit a file, its locations, paths and uses stay.", "Note")["oxford-comma"], "oxford-comma")
+assert(not flags("Luwu writes it the way you'd index it.", "Note")["trailing-the-way"], "trailing-the-way")
+assert(flags("Parentheses split the object the way the constructor builds it.", "Note")["trailing-the-way"], "trailing-the-way")
+assert(not flags("Scripts, like the build script, run on it.", "Note")["trailing-like"], "trailing-like")
+assert(not flags("`a` gives a path, `b` reads names, and `c` finds every call.", "Note")["paired-code-examples"], "paired-code-examples")
+assert(not flags("Methods are shared, which means a class can call them.", "Note")["comma-which"], "which means was flagged")
+assert(not flags("Decoding starts at byte `i`, which defaults to 1.", "Note")["comma-which"], "a description was flagged")
+assert(flags("The parser stores children, which costs memory.", "Note")["comma-which"], "a which clause passed")
+assert(not flags("The page covers its branches, building it, and testing it.", "Note")["comma-ing"], "an ing list was flagged")
+assert(flags("The call returns early, skipping the check.", "Note")["comma-ing"], "an ing clause passed")
+assert(not flags("The sweep runs, while scripts wait.", "Note")["comma-while"], "comma-while came back")
+assert(not flags("Report any bad error message, including ones from Luau.", "Note")["comma-ing"], "a preposition was flagged")
+assert(flags("The list is private, so it's hidden.", "Error")["error-pronoun"], "a contraction hid a pronoun")
+assert(flags("Écrit the file.", "Fix")["fix-past-tense"], "a non-past opener passed")
+assert(not flags("fix(parser): moved the check into `parse`", "Fix")["fix-past-tense"], "a commit subject's scope was read as the opener")
+assert(flags("fix(parser): the check is in `parse`", "Fix")["fix-past-tense"], "a non-past commit subject passed")
+
+--- Whether the code rules find `name` in `source`
+const function reports(source: string, name: string): boolean
+    for _, finding in code_lint.findings(source, true) do
+        return true if finding.text:contains(`[{name}]`)
+    end
+    return false
+end
+
+for _, rule in code_rules.RULES do
+    assert(reports(rule.example, rule.name), `the code rule {rule.name} doesn't flag its example`)
+end
+
+const GIVEN = "const seen = { for _, v in rest or {} give v }"
+assert(reports(GIVEN, "loop-fallback"), "a comprehension over an empty fallback passed")
+const DEFAULT = "const names = rest or {}\nconst title = name or \"\"\nfor _, v in names do\n    print(v, title)\nend"
+assert(not reports(DEFAULT, "loop-fallback"), "a real default was flagged")
+
+const BINDS = "local function f(x)\n    if x is Ok(v) then\n        return v\n    end\nend"
+assert(not reports(BINDS, "guard"), "a binding condition can't be a guard")
+
+const CLEAN = "const function f(x: { [string]: true? }, name: string)\n    return nil if not x[name]\n    if x[name] then\n        return 1, 2\n    end\n    return name\nend\n"
+const clean = code_lint.findings(CLEAN, true)
+assert(#clean == 0, `clean code was flagged: {if clean[1] then clean[1].text else ""}`)
+
+--- An `if` that returns a real value is a path the function is for
+const MAIN_PATH = "local function f(x)\n    if x then\n        return g(x)\n    end\n    return 1\nend"
+assert(not reports(MAIN_PATH, "guard"), "a main path was called an early exit")
+const LAST = "local function f(x)\n    if x then\n        return nil\n    end\nend"
+assert(not reports(LAST, "guard"), "the last statement isn't an early exit")
+const SPACED = "local function f(x)\n    const a = 1\n    const b = 2\n    const c = 3\n\n    return g(a) if x\n\n    return a + b + c\nend"
+assert(not reports(SPACED, "buried-guard"), "a guard with room around it was flagged")
+
+--- A list that's read again while it's filled, or used as a list afterwards, stays a list
+const DEDUP = "local function f(xs)\n    const out = {}\n    for _, x in xs do\n        if not table.find(out, x) then\n            table.insert(out, x)\n        end\n    end\n    return out\nend"
+assert(not reports(DEDUP, "comprehension"), "a loop that reads its result can't be a comprehension")
+const KEPT = "local function f(xs)\n    const parts = {}\n    for _, x in xs do\n        table.insert(parts, x)\n    end\n    print(#parts)\n    return table.concat(parts)\nend"
+assert(not reports(KEPT, "text-builder"), "a list that's counted isn't only text")
+
+--- Lists and lone functions aren't a class waiting to happen
+const LISTS = "const function first(xs: { string }) end\nconst function last(xs: { string }) end"
+assert(not reports(LISTS, "methods"), "functions over a list were called methods")
+const LONE = "type Box = { size: number }\nconst function grow(box: Box) end\nconst function other(n: number) end"
+assert(not reports(LONE, "methods"), "one function was called a group")
+
+--- The functions of a group can be anywhere in the module
+const APART = "type Box = { size: number }\nconst function grow(box: Box) end\nconst LIMIT = 1\nconst function other(n: number) end\nexport function shrink(box: Box) end"
+assert(reports(APART, "methods"), "functions apart from each other weren't grouped")
+
+--- A record decoded from JSON stays a record, whether this module or one beside it does the decoding
+const DECODED = "type Box = { size: number }\nconst function grow(box: Box) end\nconst function shrink(box: Box) end\ngrow(json.decode(\"{}\") :: Box)"
+assert(not reports(DECODED, "methods"), "a decoded record was called a class")
+const STORE = "tests/fixtures/store.luwu"
+const beside = code_lint.findings(fs.readfile(STORE), true, STORE)
+assert(#beside == 0, "a record that another module decodes was flagged")
+assert(reports(fs.readfile(STORE), "methods"), "the fixture stopped looking like a group")
+
+--- A short nest reads fine. A deep one doesn't.
+const SHORT_NEST = "for _, row in {} do\n    for _, v in row do\n        print(v)\n    end\nend"
+assert(not reports(SHORT_NEST, "nested-loop"), "a short nest was flagged")
+const DEEP_NEST = "for _, row in {} do\n    for _, v in row do\n        if v then\n            if v > 1 then\n                print(v)\n            end\n        end\n    end\nend"
+assert(reports(DEEP_NEST, "nested-loop"), "a deep nest wasn't flagged")
+
+--- A named check stays named, and an identifier pattern is ASCII on purpose
+const NAMED = "local function f(n)\n    const long_enough = n >= 8\n    if long_enough then\n        print(n)\n    end\nend"
+assert(not reports(NAMED, "if-const"), "a named check was folded into the condition")
+const IDENTIFIER = "local ext = (\"a.luau\"):match(\"%.([%a]+)$\")"
+assert(not reports(IDENTIFIER, "unicode"), "a file extension pattern was flagged")
+const NAME = "local n = (\"x = 1\"):match(\"^[%a_][%w_]*\")"
+assert(reports(NAME, "unicode"), "an ASCII identifier pattern wasn't flagged")
+assert(reports("local caféName = 1", "naming"), "a camelCase name with an accent wasn't flagged")
+
+--- A result can be tested with a method. `.{ }` is already short.
+const TESTS_RESULT = "local function f(r)\n    if r:err() then\n        print(r)\n    end\nend"
+assert(not reports(TESTS_RESULT, "result-method"), "a plain result test was flagged")
+const SHORT = "local a, b = 1, 2\nlocal t = .{ a, b }"
+assert(not reports(SHORT, "record-shorthand"), "the short record spelling was flagged")
+
+--- A comment with a reason accepts the code, on its line or above it
+const ABOVE = "-- allow(any): the decoder gives any value\nlocal x: any = 1"
+assert(not reports(ABOVE, "any"), "an accepted line was flagged")
+assert(not reports("local x: any = 1 -- allow(cast, any): decoded", "any"), "an accepting comment on the line was ignored")
+assert(reports("-- allow(any):\nlocal x: any = 1", "any"), "a comment with no reason accepted the code")
+assert(reports("-- allow(cast): decoded\nlocal x: any = 1", "any"), "accepting another rule accepted this one")
+assert(reports("-- allow(any): decoded\nlocal y = 2\nlocal x: any = 1", "any"), "a comment reached past other code")
+const DOCUMENTED = "--- Adds one\n-- allow(any): a number or a vector\nlocal function f(x: any)\n    return x\nend"
+assert(not reports(DOCUMENTED, "doc-comment"), "an accepting comment hid the doc comment")
+
+--- Layouts that pass: every accepted if-then-else expression, plus an `if` statement with `then` on a separate line
+const LAYOUTS = {
+    "local foo = if a then x else y",
+    "local foo =\n    if a then x\n    else y",
+    "local foo =\n    if a then\n        x\n    elseif b then\n        y\n    else\n        z",
+    "local s = `{if a then x else y}`",
+    "if\n    a\n    and b\nthen\n    print(a)\nend",
+}
+for _, layout in LAYOUTS do
+    assert(not reports(layout, "leading-then"), `an accepted layout was flagged: {layout}`)
+end
+
+--- Layouts the layout rules leave alone
+const SPREAD = {
+    "local s = x:trim()",
+    "local s = x\n    :trim()\n    :len()",
+    "local s = `{x:trim():len()}`",
+    "local t = .{ a, b }",
+    "local t = {\n    a = 1,\n    b = 2,\n}",
+    "local t = { 1, 2, 3 }",
+}
+for _, layout in SPREAD do
+    assert(not reports(layout, "one-line-chain"), `a chain was flagged: {layout}`)
+    assert(not reports(layout, "one-field-per-line"), `a record was flagged: {layout}`)
+end
+assert(reports("local s = x\n    :trim():len()", "one-line-chain"), "two calls sharing a line weren't flagged")
+
+--- Two conditions stay an expression, and an `if` statement can have any number
+assert(not reports("local s = if a then 1 elseif b then 2 else 3", "match-expr"), "two conditions were flagged")
+const STATEMENT = "if a then\n    f()\nelseif b then\n    f()\nelseif c then\n    f()\nend"
+assert(not reports(STATEMENT, "match-expr"), "an `if` statement was flagged")
+
+--- A list that's only read accepts any list, and a map isn't a list
+assert(not reports("local function f(sizes: { read number }) end", "number-list"), "a read-only list was flagged")
+assert(not reports("local ages: { [string]: number? } = {}", "number-list"), "a map was flagged")
+
+--- A list and a map read through each other, and two that only look alike
+const PAIRED = "local order, ages = {}, {}\nlocal name, age = \"a\", 1\nages[name] = age\ntable.insert(order, name)\n"
+    .. "for _, each in order do\n    print(ages[each])\nend"
+assert(reports(PAIRED, "ordered-map"), "a list and map read through each other weren't flagged")
+const SEEN = "local list, seen = {}, {}\nlocal x = 1\nseen[x] = true\ntable.insert(list, x)"
+assert(not reports(SEEN, "ordered-map"), "a set of the list's items was flagged")
+const PLAIN = "local sizes: { number } = {}"
+assert(not reports(PLAIN, "number-list"), "a number list outside an optimized file was flagged")
+
+--- One member in common is too little for a trait
+const ONE_SHARED = "class Cat\n    name = \"\"\n    lives = 9\nend\nclass Dog\n    name = \"\"\n    tricks = 0\nend"
+assert(not reports(ONE_SHARED, "shared-members"), "classes with one member in common were flagged")
+
+--- A single member says too little, and a `private` member makes `public` necessary
+assert(not reports("class P\n    public x = 1\nend", "redundant-public"), "a lone member was flagged")
+const MIXED = "class P\n    public x = 1\n    private y = 2\nend"
+assert(not reports(MIXED, "redundant-public"), "needed `public` words were flagged")
+assert(reports("class P(public a: number, public b: number) end", "redundant-public"), "parameters weren't read")
+const KEPT_TRAIT = "trait Shape\n    variant class Circle end\n    class Helper end\nend"
+assert(not reports(KEPT_TRAIT, "trait-of-variants"), "a trait with a helper class was flagged")
+assert(not reports("class Loader end\nclass Lexer end", "shared-prefix"), "names with a common start were flagged")
+assert(reports("class HTTPClient end\nclass HTTPServer end", "shared-prefix"), "a shared acronym wasn't flagged")
+
+--- A constructor call takes the shorthand too
+assert(reports("local a, b = 1, 2\nlocal p = P { a = a, b = b }", "record-shorthand"), "a constructor wasn't flagged")
+
+--- One shorthand field is enough to keep the `.`
+assert(not reports("local a = 1\nlocal t = .{ a, c = 2 }", "useless-shorthand"), "a mixed shorthand was flagged")
+
+--- Every way of writing the call, and two that aren't about lines or aren't seal scripts
+const SEAL = "local fs = require(\"@std/fs\")\nlocal s = \"a\"\n"
+for _, call in { "s:gmatch(\"([^\\r\\n]*)\\r?\\n\")", "string.gmatch(s, \"(.-)\\n\")" } do
+    assert(reports(`{SEAL}for line in {call} do\n    print(line)\nend`, "splitlines"), `{call} wasn't flagged`)
+end
+assert(not reports(`{SEAL}for word in s:gmatch("%S+") do\n    print(word)\nend`, "splitlines"), "words were flagged")
+assert(not reports("for line in (\"a\"):gmatch(\"[^\\n]+\") do\n    print(line)\nend", "splitlines"), "not seal")
+
+--- A comment about ASCII or bytes, a `Text` and a value that isn't prose all pass
+const TITLE = "local title = \"a\"\n"
+assert(not reports(`{TITLE}-- the titles are ASCII\nlocal short = title:sub(1, 3)`, "byte-cut"), "a proven cut")
+assert(not reports(`{TITLE}local short = title:sub(1, 3) -- raw bytes`, "byte-cut"), "raw bytes")
+assert(not reports("local title = collections.Text(\"a\")\nlocal short = title:sub(1, 3)", "byte-cut"), "a Text")
+assert(not reports("local digest = \"a\"\nlocal short = digest:sub(1, 8)", "byte-cut"), "not prose")
+assert(reports(`{TITLE}local from = title:find(":")\nlocal rest = title:sub(from + 2)`, "byte-cut"), "a search")
+assert(reports(`{TITLE}local short = string.sub(title, 1, 80)`, "byte-cut"), "a plain call wasn't flagged")
+
+--- A library's exported values and outside spellings stay lowercase
+assert(not reports("export type Display = \"none\" | \"block\"", "naming"), "an exported union was flagged")
+assert(not reports("local x: \"auto\" | \"flex-start\" = \"auto\"", "naming"), "an outside spelling was flagged")
+assert(reports("type State = \"open\" | \"closed\"", "naming"), "a script's own union wasn't flagged")
+
+--- An `allow-file` comment that gives a reason turns rules off from any line of a file
+const CUT = "local title = \"a\"\nlocal short = title:sub(1, 3)"
+assert(not reports(`-- allow-file(ascii): titles here are ids\n{CUT}`, "byte-cut"), "an ASCII file was flagged")
+assert(not reports("-- allow-file(any): decoded\nlocal x: any = 1", "any"), "one rule wasn't turned off")
+assert(reports(`-- allow-file(ascii):\n{CUT}`, "byte-cut"), "no reason was given")
+assert(not reports(`--!strict\n{CUT}\n-- allow-file(ascii): ids only`, "byte-cut"), "a comment at the end wasn't read")
+
+--- Declarations nested in another are read too
+const NESTED = "class Outer\n    class Inner\n        public x = 1\n        public y = 2\n    end\nend"
+assert(reports(NESTED, "redundant-public"), "a nested class wasn't read")
+
+for _, sentence in { "Reading a table field gives nil.", "Two table fields clash.", "Check a table's field.", "Each field of a table is read." } do
+    assert(flags(sentence, "Note")["table-field"], `not flagged: {sentence}`)
+end
+assert(not flags("A class field has a default.", "Note")["table-field"], "a class field was flagged")
+
+for _, sentence in {
+    "A parameter as luwu-lsp reads it.",
+    "This is the file as `load` reads it, comments included.",
+    "The entries are written as the docs parser reads them.",
+} do
+    assert(flags(sentence, "Note")["as-x-reads-it"], `not flagged: {sentence}`)
+end
+for _, sentence in {
+    "The file closes as soon as the loader reads it.",
+    "The value is stored as text and the parser reads it.",
+    "The loader opens the file and reads it.",
+} do
+    assert(not flags(sentence, "Note")["as-x-reads-it"], `flagged: {sentence}`)
+end
+
+--- A file in a Luwu checkout that a C++ rule reads
+const LUWU = config.LUWU
+const CPP_FILES = {
+    `{LUWU}/VM/src/lapi.cpp`,
+    `{LUWU}/Ast/src/Parser.cpp`,
+    `{LUWU}/Compiler/src/Compiler.cpp`,
+    `{LUWU}/Analysis/src/TypeChecker2.cpp`,
+    `{LUWU}/tests/Parser.test.cpp`,
+}
+
+--- The names of the C++ rules broken when a file at `path` goes from `old` to `new`
+const function breaks(path: string, old: string, new: string): { [string]: true? }
+    return {
+        for _, finding in cpp_lint.added(path, old, new)
+        give [finding.rule.name] = true
+    }
+end
+
+--- `vm-cxx11` only applies in a tree whose Makefile builds `VM/` as C++11
+const CXX11_FILE = "tests/fixtures/cxx11/VM/src/lapi.cpp"
+
+--- A file that the rule named `name` reads
+const function file_for(name: string, files: string, reads_tests: boolean): string
+    return CXX11_FILE if name == "vm-cxx11"
+    for _, file in CPP_FILES
+        when file:find(files)
+        when reads_tests or not file:contains("/tests/")
+    do
+        return file
+    end
+    error(`no test file for the C++ rule {name}`)
+end
+
+for _, rule in cpp_rules.RULES do
+    const name = rule.name
+    const path = file_for(name, rule.files, rule.reads_tests)
+    assert(breaks(path, "", rule.example)[name], `the C++ rule {name} doesn't flag its example`)
+    assert(not breaks(path, "", rule.passes)[name], `the C++ rule {name} flags C++ that passes`)
+    assert(not breaks(path, rule.example, rule.example)[name], `the C++ rule {name} flags existing code`)
+    assert(breaks(path, "", `// allow({name}):\n{rule.example}`)[name], `a comment with no reason accepted {name}`)
+end
+const CXX17 = "void f()\n{\n    if constexpr (sizeof(int) == 4)\n        g();\n}"
+assert(breaks(CXX11_FILE, "", CXX17)["vm-cxx11"], "C++17 passed in a C++11 tree")
+assert(not breaks("elsewhere/VM/src/lapi.cpp", "", CXX17)["vm-cxx11"], "C++17 was flagged in another tree")
+
+const VM = CPP_FILES[1]
+const CAST = "static int f(lua_State* L)\n{\n    int count = int(luaL_checknumber(L, 2));\n    return count;\n}"
+
+--- An edit that rewords or moves a line that already broke the rule isn't flagged
+const REWORDED = CAST:replace("int count", "int total")
+assert(not breaks(VM, CAST, REWORDED)["double-cast"], "a reworded line was flagged")
+assert(breaks(VM, CAST, `{CAST}\n{REWORDED:replace("int f(", "int g(")}`)["double-cast"], "a second cast passed")
+assert(not breaks(VM, CAST, `static int g();\n\n{CAST}`)["double-cast"], "a moved line was flagged")
+
+--- An undefined cast: the range check comes after the cast on the same line
+const LATE_CHECK = "bool f(double value)\n{\n    return value == double(int64_t(value)) && fabs(value) < 9007199254740992.0;\n}"
+assert(breaks(VM, "", LATE_CHECK)["double-cast"], "a cast before its range check passed")
+const EARLY_CHECK = "bool f(double value)\n{\n    return fabs(value) < 9007199254740992.0 && value == double(int64_t(value));\n}"
+assert(not breaks(VM, "", EARLY_CHECK)["double-cast"], "a cast after its range check was flagged")
+
+--- Comments and strings aren't code
+assert(not breaks(VM, "", "// int(luaL_checknumber(L, 2)) is undefined")["double-cast"], "a comment was read as code")
+const QUOTED = "void f()\n{\n    print(\"int(luaL_checknumber(L, 2))\");\n}"
+assert(not breaks(VM, "", QUOTED)["double-cast"], "a string was read as code")
+
+--- Two overloads that call each other aren't recursion
+const OVERLOADS = "void push(lua_State* L, Name name)\n{\n    push(L, name.value);\n}\nvoid push(lua_State* L, int value)\n{\n}"
+assert(not breaks(VM, "", OVERLOADS)["script-recursion"], "an overload was called recursion")
+
+--- A lambda and a block `if` both end where the binding's scope does
+const TESTS = CPP_FILES[5]
+const LAMBDA = "void f()\n{\n    auto [a, b] = g();\n    auto h = [&]\n    {\n        return a;\n    };\n}"
+assert(breaks(TESTS, "", LAMBDA)["captured-binding"], "a lambda's capture passed")
+const OUT_OF_SCOPE = "void f()\n{\n    for (const auto& [name, count] : list)\n        CHECK(name == count);\n    INFO(name);\n}"
+assert(not breaks(TESTS, "", OUT_OF_SCOPE)["captured-binding"], "a binding was used after its scope")
+const CHECKED = "void f()\n{\n    for (const auto& [name, count] : list)\n        CHECK_MESSAGE(name == count, \"wrong\");\n}"
+assert(not breaks(TESTS, "", CHECKED)["captured-binding"], "a condition was called a message")
+
+--- Rules for the source skip tests. Vendored and generated code isn't read.
+assert(not breaks(TESTS, "", CAST)["double-cast"], "a rule for the source read a test")
+assert(cpp_lint.is_checked(VM) and cpp_lint.is_checked(TESTS), "Luwu's C++ wasn't read")
+for _, path in { `{LUWU}/extern/doctest.h`, `{LUWU}/AstLib/src/AstNodes.gen.cpp`, `{LUWU}/README.md`, "/tmp/a.cpp" } do
+    assert(not cpp_lint.is_checked(path), `{path} was read`)
+end
+
+--- The stop hook drops a noted line once it's fixed, accepted, or gone
+const WRITER = "static void write(lua_State* L, int index)\n{\n    write(L, index);\n}"
+assert(cpp_lint.still_breaks(VM, WRITER, "script-recursion", "write(L, index);"), "a noted line was dropped")
+assert(not cpp_lint.still_breaks(VM, "", "script-recursion", "write(L, index);"), "a removed line was kept")
+const ABOVE_IT = `// allow(script-recursion): two levels at most\n{WRITER}`
+assert(not breaks(VM, "", ABOVE_IT)["script-recursion"], "a comment above the function didn't accept it")
+const EXPLAINED = WRITER:replace("    write", "    // allow(script-recursion): two levels at most\n    write")
+assert(not cpp_lint.still_breaks(VM, EXPLAINED, "script-recursion", "write(L, index);"), "an accepted line was kept")
+
+require("./copies")
+require("./rust")
+require("./growth")
+require("./oversized")
+
+print(`ok: {#rules.RULES} rules and {#cpp_rules.RULES} C++ rules`)

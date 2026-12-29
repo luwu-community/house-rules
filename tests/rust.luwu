@@ -1,0 +1,176 @@
+--[=[
+    Tests for reading Rust and finding copies in it. The fixtures are from mluau.
+]=]
+-- allow-file(ascii): Rust code, not prose
+const fs = require("@std/fs")
+const copy_lint = require("@checks/copies/copy_lint")
+const copies = require("@checks/copies/copies")
+const rust_units = require("@checks/copies/rust_units")
+const unit_index = require("@checks/copies/unit_index")
+
+--- A project's files by path
+type Files = { [string]: string? }
+
+--- What the hook says when the file at `path` in `files` becomes `new`
+const function repeats(files: Files, path: string, new: string): { copy_lint.Repeat }
+    const project: copies.Project = {
+        find = rust_units.find,
+        reads_parts = false,
+        includes_edited = true,
+        branch = nil,
+        read = function(file: string): string?
+            return files[file]
+        end,
+        origin = function(near: copies.Match): copies.Match?
+            return near
+        end,
+        open = function(): unit_index.Index
+            return unit_index.Index({
+                for file, content in files when content
+                give {
+                    path = file,
+                    stamp = "",
+                    data = unit_index.pack(rust_units.find(content)),
+                }
+            })
+        end,
+    }
+    return copy_lint.repeats(.{ path, old = files[path] or "", new }, project)
+end
+
+--- One line for each unit in `source`: its kind, name, first line, and last line
+const function names_in(source: string): string
+    return table.concat({ for _, unit in rust_units.find(source) give `{unit.kind} {unit.name} {unit.line}-{unit.last_line}` }, "\n")
+end
+
+const function expect_units(source: string, ...: string)
+    const wanted = table.concat({ ... }, "\n")
+    const found = names_in(source)
+    assert(found == wanted, `expected\n{wanted}\nbut found\n{found}`)
+end
+
+expect_units(
+    [==[
+/* a /* nested */ fn comment() {} */
+pub struct Point<T> where T: Copy {
+    #[serde(default)]
+    pub x: Vec<(T, T)>,
+    y: T,
+}
+
+#[derive(Debug)]
+enum Shape {
+    Circle(f32), // fn no() {}
+    Square { side: f32 },
+    Dot = 3,
+}
+
+impl<T: Copy> Point<T> {
+    pub const ZERO: [u8; 2] = [0, 0];
+    pub(crate) async unsafe fn first<'a>(&'a self) -> &'a T { "}"; '}'; r#"}"#; b'\''; 1.0..2.0; self.x }
+    fn second(&self) {}
+    fn third(&self) where T: Into<u8> {
+        fn inner() {}
+    }
+}
+
+impl<T> fmt::Display for Point<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { Ok(()) }
+}
+
+pub trait Draw: Sized {
+    fn draw(&self);
+    fn twice(&self) { self.draw(); self.draw(); }
+    fn thrice(&self);
+}
+
+macro_rules! make { () => { fn made() {} } }
+
+mod inside {
+    extern "C" fn callback(state: *mut State) -> c_int { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper() {}
+}
+
+#[cfg(not(test))]
+fn shipped() -> impl Fn(u8) { |_| () }
+
+#[test]
+fn checks() {}
+
+fn last() {}
+]==],
+    "Record Point 2-6",
+    "Names Shape 9-13",
+    "Record impl Point 15-22",
+    "Function Point::first 17-17",
+    "Function Point::second 18-18",
+    "Function Point::third 19-21",
+    "Function Point::fmt 25-25",
+    "Record trait Draw 28-32",
+    "Function Draw::twice 30-30",
+    "Function callback 37-37",
+    "Function shipped 46-46",
+    "Function last 51-51"
+)
+
+--- Two functions with the same code count as the same whatever their locals are called
+const function same(a: string, b: string): boolean
+    return copies.is_same_code(rust_units.find(a)[1], rust_units.find(b)[1])
+end
+const LOCALS = [==[fn f(NAME: &str, n: u8) -> u8 {
+    let Some((NAME2, mut count)) = split(NAME) else { return 0 };
+    for (index, NAME3) in NAME2.iter().enumerate() { count += index; push(NAME3) }
+    if let Ok(NAME4) = parse(NAME2) { push(NAME4) }
+    match count { 0 => {} NAME5 if NAME5 > 2 => push(NAME5), Kind::Big(NAME6) => push(NAME6), _ => {} }
+    list.map(|NAME7, _| NAME7 + 1)
+}]==]
+assert(same(LOCALS:replace("NAME", "a"), LOCALS:replace("NAME", "other")), "a renamed local changed the code")
+assert(not same(LOCALS, LOCALS:replace("Kind::Big", "Kind::Small")), "another variant counted as the same code")
+assert(not same(LOCALS, LOCALS:replace("push(", "pop(")), "another call counted as the same code")
+
+const TABLE = "/mluau/src/table.rs"
+const CLASS = "/mluau/src/class.rs"
+const COPY = fs.readfile("tests/fixtures/copies/class_get.rs")
+const TABLE_FILES: Files = { [TABLE] = fs.readfile("tests/fixtures/copies/get_protected.rs") }
+const found = repeats(TABLE_FILES, CLASS, COPY)
+assert(#found == 1 and found[1]:is_refused(), "a copied method passed")
+const said = found[1]:text()
+assert(said:contains(`"Class::get" copies existing code: {TABLE}:2 Table::get_protected`), said)
+assert(said:contains("a module both files can use"), said)
+
+const ALLOWED = COPY:replace("    pub fn get<", "    // allow(copied-code): Class can't deref to Table\n    #[inline]\n    pub fn get<")
+assert(#repeats(TABLE_FILES, CLASS, ALLOWED) == 0, "an accepted copy was reported")
+const EMPTY_REASON = ALLOWED:replace(": Class can't deref to Table", ":")
+assert(#repeats(TABLE_FILES, CLASS, EMPTY_REASON) == 1, "a copy was accepted without a reason")
+
+const function expect_none(files: Files, path: string, new: string, why: string)
+    const reports = repeats(files, path, new)
+    assert(#reports == 0, `{why}: {if #reports > 0 then reports[1]:text() else ""}`)
+end
+const HAS_COPY: Files = { [TABLE] = TABLE_FILES[TABLE], [CLASS] = COPY }
+expect_none(HAS_COPY, CLASS, `{COPY}\nfn new() -> u8 \{ 4 \}\n`, "an edit near an old copy was reported")
+expect_none(HAS_COPY, CLASS, COPY:replace("check_stack(state, 4)", "check_stack(state, 5)"), "an edited copy was reported")
+expect_none(HAS_COPY, CLASS, COPY:replace("fn get<", "fn fetch<"), "a renamed function was reported")
+
+-- a type's functions for one trait look alike in every type
+const FMT = "impl Debug for A {\n    fn fmt(&self, f: &mut Formatter) -> Result { f.debug_tuple(\"A\").field(&self.0).finish() }\n}\n"
+const OTHER_FMT = FMT:replace("for A", "for B")
+expect_none({ ["/x/src/a.rs"] = FMT }, "/x/src/b.rs", OTHER_FMT, "a trait's method was reported")
+
+const TTY = "enum WhichTty { Stdin, Stdout, Stderr, All }\n"
+const copied_enum = repeats({ ["/x/src/a.rs"] = TTY }, "/x/src/b.rs", TTY:replace("WhichTty", "Stream"))
+assert(#copied_enum == 1 and copied_enum[1]:is_refused(), "a copied enum passed")
+const POINT = "pub struct Span { pub start_line: usize, pub end_line: usize, pub start_byte: usize, pub end_byte: usize }\n"
+const copied_struct = repeats({ ["/x/src/a.rs"] = POINT }, "/x/src/b.rs", POINT:replace("Span", "Range"))
+assert(#copied_struct == 1 and copied_struct[1]:is_refused(), "a copied struct passed")
+
+-- code that isn't finished yet
+for _, broken in { "fn f(", "impl", "struct X {", "fn f() { \"", "/* open", "r#\"open", "enum E { A(", "#[", "'", "fn", "match x { =>" } do
+    rust_units.find(broken)
+end
+
+return nil

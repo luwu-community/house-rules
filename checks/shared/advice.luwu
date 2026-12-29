@@ -1,0 +1,24 @@
+--[=[
+    How the hooks put several findings in one message
+]=]
+
+--- The most findings shown for one edit
+const MAX_SHOWN = 5
+
+--- `heading`, the first of `findings`, and `how_to_allow`, or nil when there are no findings
+export function listed(heading: string, findings: { string }, how_to_allow: string): string?
+    return nil if #findings == 0
+
+    const shown = table.concat(findings, "\n", 1, math.min(#findings, MAX_SHOWN))
+    return `{heading}\n{shown}\n{how_to_allow}`
+end
+
+--- One paragraph or line with something to fix
+export type Written = {
+    path: string,
+    text: string,
+    error: boolean?,
+    style: string?,
+    --- the C++ rule that the line `text` breaks. What's in `style` says how to fix it.
+    rule: string?,
+}

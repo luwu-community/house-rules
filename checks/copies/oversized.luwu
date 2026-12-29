@@ -1,0 +1,416 @@
+--[=[
+    Two rules that keep big code from getting bigger. `long-function` refuses an edit that adds code to a function that's
+    too long or too tangled already, and a new function that starts that way. `crowded-struct` does the same for a type
+    with too many fields. Both compare the code with the last commit. Code that moved is never refused.
+]=]
+-- allow-file(ascii): code, not prose
+const fs = require("@std/fs")
+const advice_text = require("@checks/shared/advice")
+const allow = require("@checks/shared/allow")
+const copies = require("./copies")
+const function_size = require("./function_size")
+const languages = require("./languages")
+const luwu_size = require("./luwu_size")
+const origins = require("./origins")
+const projects = require("./projects")
+const shapes = require("./code_shapes")
+
+type Unit = shapes.Unit
+type Units = { Unit }
+type Change = copies.Change
+type Section = function_size.Section
+type Size = function_size.Size
+type Language = languages.Language
+
+--- The names of the rules
+export type Rule = "long-function" | "crowded-struct"
+
+--- A function with more lines than this is too long when it's also tangled. A long flat one is easy to read.
+export MAX_LINES = 120
+const TANGLED = 25
+--- A function more tangled than this is too tangled at any length. About one in a hundred in Luwu is over a limit.
+export MAX_TANGLE = 60
+--- A type with more fields than this gets no more
+export MAX_FIELDS = 30
+
+--- How many lines an oversized function can gain between two commits. A bug fix fits in it.
+export SPARE_LINES = 15
+--- How much its branch score can go up
+export SPARE_TANGLE = 12
+
+--- A function with fewer lines than this isn't measured
+const SHORTEST = 20
+--- How much of a new function was in one older function when the code is only moved
+const MOVED = 0.5
+--- The most files that are searched for the old place of moved code by its name, and by the lines they lost
+const MAX_FILES = 6
+
+--- What the rules know about the rest of the project
+export type Project = {
+    --- the file at `path` as of the last commit, or nil when it has none
+    committed: (path: string) -> string?,
+    --- whether git is in the middle of a merge or rebase. Other people's code arrives there.
+    is_merging: (path: string) -> boolean,
+    --- older functions and types that could be where `unit` in the file at `path` came from
+    sources: (path: string, unit: Unit) -> Units,
+}
+
+--- A function or type that grew too much
+export type Finding = {
+    rule: Rule,
+    path: string,
+    line: number,
+    name: string,
+    text: string,
+}
+
+--- The units in a file, or in the part of it that changed
+type Version = {
+    text: string,
+    first_line: number,
+    language: Language,
+    units: Units,
+}
+
+const function version_of(text: string, language: Language, first_line: number): Version
+    return .{ text, first_line, language, units = languages.READERS[language](text, first_line) }
+end
+
+--- The code of `unit`
+-- allow(methods): a version is a plain record of what was read
+const function code_of(version: Version, unit: Unit): string
+    -- allow(byte-cut): the cuts are at the unit's first and last token
+    return version.text:sub(unit.from, unit.to)
+end
+
+--- The sections of a function
+const function sections_of(version: Version, unit: Unit): { Section }
+    if version.language == "Luwu" then
+        for _, sized in luwu_size.find(version.text) when sized.line == unit.line and sized.last_line == unit.last_line do
+            return sized.sections
+        end
+        return {}
+    end
+
+    const tokens = languages.TOKENIZERS[version.language](code_of(version, unit), unit.line)
+    return function_size.sections(tokens, version.language == "Rust")
+end
+
+--- The unit in `version` that's most likely an older version of `unit`: one with its name, or a renamed one
+const function older(version: Version, unit: Unit): Unit?
+    local best: Unit? = nil
+    local best_score = 0
+    for _, other in version.units when other.kind == unit.kind do
+        const same = copies.sameness(unit.shape, other.shape)
+        const score = if other.name == unit.name then same + 1 else same
+        const is_version = other.name == unit.name or same >= MOVED
+        if is_version and score > best_score then
+            best = other
+            best_score = score
+        end
+    end
+    return best
+end
+
+const function is_too_big(size: Size): boolean
+    return size.tangle > MAX_TANGLE or (size.lines > MAX_LINES and size.tangle > TANGLED)
+end
+
+--- The size that `section` had among `old`. An arm that's new, or one that's gone, counts as part of the function itself.
+const function size_before(section: Section, old: { Section }, now: { Section }): Size
+    const labels: { [string]: true? } = { for _, each in now give [each.label] = true }
+    const size: Size = {
+        lines = 0,
+        tangle = 0,
+    }
+    if section.label ~= "" then
+        for _, each in old when each.label == section.label do
+            size.lines = math.max(size.lines, each.size.lines)
+            size.tangle = math.max(size.tangle, each.size.tangle)
+        end
+        if size.lines > 0 then
+            return size
+        end
+    end
+
+    for _, each in old when each.label == "" or not labels[each.label] do
+        size.lines += each.size.lines
+        size.tangle += each.size.tangle
+    end
+    return size
+end
+
+--- How many comments accept `rule` in or above `unit`. One that was there at the last commit accepts nothing new.
+const function acceptances(version: Version, unit: Unit, rule: Rule): number
+    const lines = version.text:split("\n")
+    const offset = version.first_line - 1
+    const marker = languages.COMMENTS[version.language]
+    const first = allow.first_above(lines, unit.line - offset, marker)
+    local count = 0
+    for
+        number = first, math.min(#lines, unit.last_line - offset)
+        when allow.accepts(lines[number], marker, rule)
+    do
+        count += 1
+    end
+    return count
+end
+
+--- Whether most of `unit` was in one of the older units `sources`
+const function is_moved(unit: Unit, sources: Units): boolean
+    for _, source in sources when source.kind == unit.kind and copies.share_in(unit.shape, source.shape) >= MOVED do
+        return true
+    end
+    return false
+end
+
+--- One edit to one file
+class Check(
+    private const path: string,
+    private const project: Project,
+    private const old: Version,
+    private const new: Version,
+    private last_commit: Version? = nil
+)
+    --- The file as of the last commit, or as it was before the edit when git doesn't have it
+    private function base(self): Version
+        if const known = self.last_commit then
+            return known
+        end
+
+        const text = self.project.committed(self.path)
+        const base = if text then version_of(text, self.new.language, 1) else self.old
+        self.last_commit = base
+        return base
+    end
+
+    private function came_from_elsewhere(self, unit: Unit): boolean
+        return is_moved(unit, self.old.units)
+            or is_moved(unit, self:base().units)
+            or is_moved(unit, self.project.sources(self.path, unit))
+    end
+
+    --- What to say about a function that the edit changed, or nil when it's fine
+    private function function_problem(self, unit: Unit): string?
+        const sections = sections_of(self.new, unit)
+        const big = { for _, section in sections when is_too_big(section.size) give section }
+        return nil if #big == 0
+
+        -- an edit that doesn't add anything passes, whatever happened before it
+        const before = older(self.old, unit)
+        const old_sections: { Section } = if before then sections_of(self.old, before) else {}
+        const base = self:base()
+        const committed = older(base, unit)
+        const base_sections: { Section } = if committed then sections_of(base, committed) else {}
+        const spare_lines = if committed then SPARE_LINES else 0
+        const spare_tangle = if committed then SPARE_TANGLE else 0
+        for _, section in big do
+            const size = section.size
+            const was = size_before(section, old_sections, sections)
+            continue if size.lines <= was.lines and size.tangle <= was.tangle
+
+            const at_commit = size_before(section, base_sections, sections)
+            const lines = size.lines - at_commit.lines
+            const tangle = size.tangle - at_commit.tangle
+            continue if lines <= spare_lines and tangle <= spare_tangle
+            continue if committed == nil and self:came_from_elsewhere(unit)
+
+            const accepted = if committed then acceptances(base, committed, "long-function") else 0
+            return nil if acceptances(self.new, unit, "long-function") > accepted
+
+            const place = if section.label == "" then `"{unit.name}"` else `The arm "{section.label}" in "{unit.name}"`
+            const measured = `{size.lines} lines of code and a branch score of {size.tangle}`
+            if committed == nil then
+                return `{place} starts out with {measured}. Split it into functions that each do one thing.`
+            end
+            return `{place} has {measured}. That's {math.max(0, lines)} lines and {math.max(0, tangle)} points more than at the last commit. `
+                .. "Put the new code in a separate function and call it here. When it needs many of this function's locals, "
+                .. "put those in a struct, or first move out a part that already does one job."
+        end
+        return nil
+    end
+
+    --- What to say about a type that the edit changed, or nil when it's fine
+    -- allow(similar-code): `still_grown` reads the old field count from a stop hook note instead of git
+    private function type_problem(self, unit: Unit): string?
+        const fields = unit.fields or {}
+        return nil if #fields <= MAX_FIELDS
+
+        const before = older(self.old, unit)
+        const had = if before then #(before.fields or {}) else 0
+        return nil if #fields <= had
+
+        const base = self:base()
+        const committed = older(base, unit)
+        const at_commit = if committed then #(committed.fields or {}) else 0
+        return nil if #fields <= at_commit
+        return nil if committed == nil and self:came_from_elsewhere(unit)
+
+        const accepted = if committed then acceptances(base, committed, "crowded-struct") else 0
+        const needed = if committed then #fields - at_commit else 1
+        return nil if acceptances(self.new, unit, "crowded-struct") - accepted >= needed
+
+        if committed == nil then
+            return `"{unit.name}" starts out with {#fields} fields. Group the ones that are set and read together in smaller types.`
+        end
+        return `"{unit.name}" has {#fields} fields, {#fields - at_commit} more than at the last commit. Put a new field in a type with the `
+            .. "fields that are set and read together with it, old ones included."
+    end
+
+    --- What's wrong with the units that the edit changed
+    public function findings(self): { Finding }
+        const unchanged: { [string]: true? } = { for _, unit in self.old.units give [code_of(self.old, unit)] = true }
+        -- allow(comprehension): the kind of a unit decides both the check and the rule
+        const found: { Finding } = {}
+        for _, unit in self.new.units when unit.kind ~= "Names" do
+            const is_function = unit.kind == "Function"
+            continue if is_function and unit.last_line - unit.line < SHORTEST
+            continue if unchanged[code_of(self.new, unit)]
+
+            const problem: string? = if is_function then self:function_problem(unit) else self:type_problem(unit)
+            const text = problem or continue
+            const rule: Rule = if is_function then "long-function" else "crowded-struct"
+            table.insert(found, .{ rule, path = self.path, line = unit.line, name = unit.name, text })
+        end
+        return found
+    end
+end
+
+--- What a change makes too big in `project`
+export function problems(change: Change, project: Project): { Finding }
+    const language = languages.of(change.path) or return {}
+    return {} if project.is_merging(change.path)
+
+    const before, after = copies.changed_parts(change.old, change.new, language == "Cpp")
+    const old = version_of(before.text, language, before.line)
+    const new = version_of(after.text, language, after.line)
+    return Check(change.path, project, old, new):findings()
+end
+
+--- A changed file and how many lines it lost
+type Shrunk = {
+    file: string,
+    lost: number,
+}
+
+--- The changed files in the checkout at `root` that code was taken out of, the ones that lost the most first
+const function shrunk_files(root: string): { string }
+    const listed = origins.git(root, "diff", "--numstat", "--no-renames", "HEAD") or return {}
+    const shrunk: { Shrunk } = {
+        for lost, file in listed:gmatch("%d+\t(%d+)\t([^\n]+)")
+        when file
+        when const count = tonumber(lost)
+        when count >= SHORTEST
+        give .{ file, lost = count }
+    }
+    table.sort(shrunk, function(a: Shrunk, b: Shrunk): boolean
+        return a.lost > b.lost
+    end)
+    return { for _, each in shrunk give each.file }
+end
+
+--- The files in the last commit of the checkout at `root` that use `name`
+const function files_using(root: string, language: Language, name: string): { string }
+    const args = { "grep", "-lwF", "-e", name, "HEAD", "--" }
+    for _, pattern in languages.FILES[language] do
+        table.insert(args, pattern)
+    end
+    const listed = origins.git(root, table.unpack(args)) or return {}
+    return { for file in listed:gmatch("HEAD:([^\n]+)") give file }
+end
+
+--- The units that the last commit had in files that use `name` or that lost a lot of code
+const function committed_units(root: string, language: Language, name: string): Units
+    const searched = {
+        for _, files in { files_using(root, language, name), shrunk_files(root) }
+        for index, file in files
+        when index <= MAX_FILES and languages.of(file) == language
+        give [file] = true
+    }
+    return {
+        for file in searched
+        when const text = origins.git(root, "show", `HEAD:{file}`)
+        for _, unit in languages.READERS[language](text)
+        give unit
+    }
+end
+
+const CHECKOUT: Project = {
+    committed = function(path: string): string?
+        const root = projects.repository_of(path) or return nil
+        return origins.last_committed(root, path)
+    end,
+    is_merging = function(path: string): boolean
+        const root = projects.repository_of(path) or return false
+        for _, name in { "MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD" } do
+            return true if origins.git(root, "rev-parse", "--verify", "--quiet", name)
+        end
+        return false
+    end,
+    sources = function(path: string, unit: Unit): Units
+        const project = projects.project_for(path)
+        const language = languages.of(path)
+        const root = projects.repository_of(path)
+        const found: Units =
+            if root and language then
+                committed_units(root, language, copies.bare_name(unit))
+            else
+                {}
+        if project then
+            const nowhere = {
+                path = "",
+                from = 0,
+                to = 0,
+            }
+            -- the edited file can be on disk already with the function in it
+            for _, near in project.open():candidates(unit, nowhere) when near.path ~= path do
+                table.insert(found, near.unit)
+            end
+        end
+        return found
+    end,
+}
+
+--- What an edit makes too big that takes the file at `path` from `old` to `new`. A failure finds nothing.
+export function added(path: string, old: string, new: string): { Finding }
+    return {} if not projects.is_compared(path)
+
+    const ran, found = pcall(function(): { Finding }
+        return problems(.{ path, old, new }, CHECKOUT)
+    end)
+    return if ran and type(found) == "table" then found else {}
+end
+
+--- What the stop hook needs to check `found` again
+export function notes(found: { Finding }): { advice_text.Written }
+    return {
+        for _, each in found
+        give {
+            path = each.path,
+            text = each.name,
+            style = `[{each.rule}] {each.text}`,
+            rule = "oversized",
+        }
+    }
+end
+
+--- What the noted function or type `name` in the file at `path` still breaks, or nil when it's fine or committed
+export function remaining(path: string, name: string): string?
+    const content = fs.file.try_read(path) or return nil
+    const old = CHECKOUT.committed(path) or ""
+    for _, found in added(path, old, content) when found.name == name do
+        return `{path}:{found.line} [{found.rule}] {found.text}`
+    end
+    return nil
+end
+
+--- How the limits work and how to accept flagged code, shown with the findings
+export HOW_TO_ALLOW = `The branch score adds one for each branch and loop, and one more for each branch, loop, or lambda around it. `
+    .. `A function over {MAX_LINES} lines with a score over {TANGLED}, or with any score over {MAX_TANGLE}, has room for {SPARE_LINES} more lines and {SPARE_TANGLE} more points per commit. `
+    .. `Use that for bug fixes. A type over {MAX_FIELDS} fields can gain none. If the code has to go there, put \`allow(<rule>): <why>\` in a comment on it. `
+    .. "The reason has to say why it can't be split off."
+
+--- What an agent is told about `found`, or nil when there's nothing
+export function advice(found: { Finding }): string?
+    return advice_text.listed("This code is too big to add to.", { for _, each in found give `{each.path}:{each.line} [{each.rule}] {each.text}` }, HOW_TO_ALLOW)
+end

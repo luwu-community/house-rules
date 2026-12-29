@@ -1,0 +1,82 @@
+--[=[
+    Checks how Luau and Luwu comments are written, apart from what they say. The compiler reads `--!` hot comments.
+    Use `--!` for nothing else. A doc comment of more than one line is a `--[=[` block.
+]=]
+
+--- The words that may follow `--!`
+const HOT_COMMENTS: { [string]: true? } = {
+    strict = true,
+    nonstrict = true,
+    nocheck = true,
+    nolint = true,
+    lint = true,
+    optimize = true,
+    native = true,
+    trust = true,
+}
+
+--- A comment written the wrong way, and what to do about it
+export class Problem
+    first: number
+    last: number
+    --- the offending lines, trimmed and joined
+    text: string
+    instruction: string
+end
+
+const function is_false_hot_comment(line: string): boolean
+    const rest = line:match("^%s*%-%-!(.*)$") or return false
+    return HOT_COMMENTS[rest:match("^%s*(%S*)") or ""] == nil
+end
+
+const function is_doc_line(line: string): boolean
+    return line:match("^%s*%-%-%-") ~= nil and line:match("^%s*%-%-%-%-") == nil
+end
+
+--- The comment style problems in a Luau or Luwu `source`
+export function problems(source: string): { Problem }
+    const lines = source:split("\n")
+    const found: { Problem } = {}
+    local first_doc = 0
+    local block = false
+    for number, line in lines do
+        if block then
+            block = not line:find("]=]", 1, true)
+            continue
+        end
+        if line:find("^%s*%-%-%[=*%[") then
+            block = not line:find("]=]", 1, true)
+        end
+
+        if is_false_hot_comment(line) then
+            table.insert(
+                found,
+                Problem {
+                    first = number,
+                    last = number,
+                    text = line:trim(),
+                    instruction = "`--!` is for hot comments the compiler reads: write `--[=[` or `---`",
+                }
+            )
+        end
+
+        if is_doc_line(line) then
+            first_doc = if first_doc == 0 then number else first_doc
+            const run_ends = not is_doc_line(lines[number + 1] or "")
+            if run_ends and number > first_doc then
+                table.insert(
+                    found,
+                    Problem {
+                        first = first_doc,
+                        last = number,
+                        text = lines[first_doc]:trim(),
+                        instruction = "write a doc comment of more than one line as a `--[=[` block, its text indented "
+                            .. "one level",
+                    }
+                )
+            end
+            first_doc = if run_ends then 0 else first_doc
+        end
+    end
+    return found
+end

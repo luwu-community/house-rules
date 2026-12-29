@@ -1,0 +1,57 @@
+--[=[
+    The languages that `copies.luwu` compares, and how each one's files are read
+]=]
+-- allow-file(ascii): file extensions and code, not prose
+const cpp_units = require("./cpp_units")
+const luwu_units = require("./luwu_units")
+const rust_units = require("./rust_units")
+const shapes = require("./code_shapes")
+
+--- A language that's compared. Luau counts as Luwu.
+export type Language = "Cpp" | "Luwu" | "Rust"
+
+--- Finds the units in some code. `first_line` is the number of its first line.
+export type Find = (source: string, first_line: number?) -> { shapes.Unit }
+
+--- File names. `*` stands for any text.
+type Patterns = { string }
+
+--- What the files of each language are called
+export FILES: { [Language]: Patterns } = {
+    Cpp = { "*.cpp", "*.h", "*.c", "*.hpp" },
+    Luwu = { "*.luwu", "*.luau" },
+    Rust = { "*.rs" },
+}
+
+--- What reads each language
+export READERS: { [Language]: Find } = {
+    Cpp = cpp_units.find,
+    Luwu = luwu_units.find,
+    Rust = rust_units.find,
+}
+
+--- Splits code in a language with brackets into tokens
+export type Tokenize = (source: string, first_line: number?) -> shapes.Tokens
+
+--- What splits each language into tokens
+export TOKENIZERS: { [Language]: Tokenize } = {
+    Cpp = cpp_units.tokenize,
+    Luwu = luwu_units.placed_tokens,
+    Rust = rust_units.tokenize,
+}
+
+--- What starts a comment in each language
+export COMMENTS: { [Language]: "//" | "--" } = {
+    Cpp = "//",
+    Luwu = "--",
+    Rust = "//",
+}
+
+--- The language of the file at `path`, or nil when it isn't compared
+export function of(path: string): Language?
+    return match path
+        when path:find("%.lu[wa]u$") then "Luwu"
+        when path:endswith(".rs") then "Rust"
+        when path:find("%.[ch]p?p?$") then "Cpp"
+        else nil
+end

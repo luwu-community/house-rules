@@ -1,0 +1,162 @@
+--- Tests for the rules about functions and types that are too big to add to
+const cpp_units = require("@checks/copies/cpp_units")
+const function_size = require("@checks/copies/function_size")
+const luwu_size = require("@checks/copies/luwu_size")
+const oversized = require("@checks/copies/oversized")
+const rust_units = require("@checks/copies/rust_units")
+const shapes = require("@checks/copies/code_shapes")
+
+const PATH = "/repo/Ast/src/Parser.cpp"
+
+--- What a test says about the project around the edited file
+type Setup = {
+    --- the file at the last commit. Without it, that's the text before the edit.
+    committed: string?,
+    --- C++ in other files
+    elsewhere: string?,
+    is_merging: boolean?,
+}
+
+--- What the agent hears when the file at `path` goes from `old` to `new`
+const function heard(path: string, old: string, new: string, setup: Setup?): string
+    const around: Setup = setup or {}
+    const found = oversized.problems(.{ path, old, new }, {
+        committed = function(_: string): string?
+            return around.committed or old
+        end,
+        is_merging = function(_: string): boolean
+            return around.is_merging == true
+        end,
+        sources = function(_: string, _: shapes.Unit): { shapes.Unit }
+            return cpp_units.find(around.elsewhere or "")
+        end,
+    })
+    return oversized.advice(found) or ""
+end
+
+const function expect(text: string, ...: string)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `expected {mention} in: {text}`)
+    end
+end
+
+const function expect_none(text: string, why: string)
+    assert(text == "", `{why}: {text}`)
+end
+
+--- The size of each section of the only function in some C++ or Rust
+const function sections(source: string, is_rust: boolean?): { function_size.Section }
+    const tokens = if is_rust then rust_units.tokenize(source) else cpp_units.tokenize(source)
+    return function_size.sections(tokens, is_rust == true)
+end
+
+const function expect_size(size: function_size.Size, lines: number, tangle: number, why: string)
+    assert(size.lines == lines and size.tangle == tangle, `{why}: {size.lines} lines, score {size.tangle}`)
+end
+
+-- nesting counts with or without braces
+const NESTED = "void f()\n\{\n    // a comment\n    if (a)\n        for (int b : c)\n            if (b && d && e)\n                g();\n\n    else if (h)\n        i();\n\}"
+expect_size(sections(NESTED)[1].size, 6, 1 + 2 + 3 + 1 + 1, "nested branches")
+const LAMBDA = "void f()\n\{\n    auto g = [&](int a) \{\n        if (a)\n            h();\n    \};\n    if (list[0])\n        g(1);\n\}"
+expect_size(sections(LAMBDA)[1].size, 6, 2 + 1, "a branch in a lambda")
+const BOTH_WAYS = "void f()\n\{\n#if A\n    if (a) \{\n#else\n    if (b) \{\n#endif\n        c();\n    \}\n    if (d)\n        e();\n\}"
+expect_size(sections(BOTH_WAYS)[1].size, 9, 3, "both sides of an #else")
+
+-- a long switch is measured by arm
+const ARMS = table.concat({ for number = 1, 20 give `    case Op::A{number}:\n    case Op::B{number}:\n        if (a)\n            b();\n        break;\n` })
+const by_arm = sections(`void f()\n\{\n    switch (op)\n    \{\n{ARMS}    \}\n\}`)
+assert(#by_arm == 21, `{#by_arm} sections in a switch with 20 arms`)
+expect_size(by_arm[1].size, 3, 1, "the function around a switch")
+expect_size(by_arm[2].size, 5, 1, "an arm")
+assert(by_arm[2].label == "case Op::A1", `an arm is called {by_arm[2].label}`)
+
+-- Rust and Luwu are counted the same way
+const RUST = "fn f(a: u8) -> u8 \{\n    match a \{\n        0 => \{\n            if b \{ 1 \} else \{ 2 \}\n        \}\n        1 => g(|x| x),\n        _ => 0,\n    \}\n\}"
+expect_size(sections(RUST, true)[1].size, 7, 1 + 2 + 1, "Rust")
+const LUWU = "const function f(a)\n    -- a comment\n    return 1 if a\n\n    for _, b in a do\n        if b and c and d then\n            g()\n        else\n            h()\n        end\n    end\nend\n"
+expect_size(luwu_size.find(LUWU)[1].sections[1].size, 8, 1 + 1 + 2 + 1 + 1, "Luwu")
+
+--- A function with `count` nested branches of three lines and three points each
+const function tangled(name: string, count: number, more: string?): string
+    const branches = { for number = 1, count give `    if (ready{number}(word))\n        for (int bit : bits{number}(word))\n            take{number}(bit);\n` }
+    return `int {name}(int word)\n\{\n{table.concat(branches)}{more or ""}\}\n`
+end
+--- `count` lines without a branch
+const function flat(count: number): string
+    return table.concat({ for number = 1, count give `    step{number}(word);\n` })
+end
+
+const BIG = tangled("Parser::parse", 40)
+expect(heard(PATH, BIG, tangled("Parser::parse", 40, flat(20))), "[long-function]", `{PATH}:1`, `"Parser::parse" has 140 lines`, "20 lines and 0 points more", "separate function")
+expect_none(heard(PATH, BIG, tangled("Parser::parse", 40, flat(5))), "a small fix was refused")
+expect_none(heard(PATH, BIG, tangled("Parser::parse", 38)), "an edit that removes code was refused")
+expect_none(heard(PATH, BIG, BIG:replace("take7", "keep7")), "a changed line was refused")
+expect_none(heard(PATH, BIG, `{BIG}{tangled("other", 3)}`), "a new small function was refused")
+expect_none(heard(PATH, tangled("Parser::parse", 2), tangled("Parser::parse", 9, flat(20))), "a function under the limits was refused")
+expect_none(heard(PATH, flat(0), `void f(int word)\n\{\n{flat(300)}\}\n`), "a long flat function was refused")
+
+-- small edits add up until the next commit, and an edit that adds nothing passes
+const GROWN = tangled("Parser::parse", 40, flat(10))
+expect(heard(PATH, GROWN, tangled("Parser::parse", 40, flat(19)), { committed = BIG }), "19 lines")
+const TOO_FAR = tangled("Parser::parse", 40, flat(30))
+expect_none(heard(PATH, TOO_FAR, TOO_FAR:replace("step3(", "step300("), { committed = BIG }), "an edit that adds nothing was refused")
+
+-- new code, code that moved, and code split off
+expect(heard(PATH, "", BIG, { committed = "" }), `"Parser::parse" starts out with 120 lines`)
+expect_none(heard(PATH, "", BIG, {
+    committed = "",
+    elsewhere = BIG,
+}), "moved code was refused")
+expect_none(heard(PATH, "", tangled("parseMembers", 35), {
+    committed = "",
+    elsewhere = BIG,
+}), "a part of a big function was refused")
+expect_none(heard(PATH, BIG, tangled("Parser::parse", 40, flat(40)), { is_merging = true }), "a merge was refused")
+
+-- a comment accepts what's added until the next commit
+const ALLOWED = "    // allow(long-function): the steps share the cursor\n"
+const WITH_REASON = tangled("Parser::parse", 40, ALLOWED .. flat(20))
+expect_none(heard(PATH, BIG, WITH_REASON), "an accepted function was refused")
+expect(heard(PATH, WITH_REASON, tangled("Parser::parse", 40, ALLOWED .. flat(40))), "20 lines")
+expect_none(heard(PATH, "", `// allow(long-function): generated\n{BIG}`, { committed = "" }), "an accepted new function was refused")
+
+-- one arm of a flat switch
+--- A function with a flat `switch` whose last arm has the code `arm`
+const function dispatch(arm: string): string
+    return `void run(int word)\n\{\n    switch (op)\n    \{\n{ARMS}    case Op::Last:\n    \{\n{arm}    \}\n    \}\n\}\n`
+end
+const BIG_ARM = tangled("x", 40):match("\{\n(.*)\}\n$") or ""
+expect_none(heard(PATH, dispatch(""), dispatch(""):replace("b();", "b();\n            c();\n            d();")), "a flat switch was refused")
+expect(heard(PATH, dispatch(BIG_ARM), dispatch(BIG_ARM .. flat(20))), `The arm "case Op::Last`)
+
+-- types
+--- A struct with `count` fields and then `more`
+const function struct(count: number, more: string?): string
+    return `struct State\n\{\n{table.concat({ for number = 1, count give `    int field{number};\n` })}{more or ""}\};\n`
+end
+const FULL = struct(oversized.MAX_FIELDS + 5)
+expect(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 5, "    int next;\n")), "[crowded-struct]", `"State" has 36 fields, 1 more`)
+expect_none(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 5, "    void next();\n")), "a new method was refused")
+expect_none(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 4)), "a removed field was refused")
+for _, field in { "struct Proto* next;", "const struct Proto* next;", "enum Kind next : 4;", "int (*next)(int, int);" } do
+    const with_field = struct(oversized.MAX_FIELDS + 5, `    {field}\n`)
+    expect(heard(PATH, FULL, with_field), `"State" has 36 fields, 1 more`)
+    expect_none(heard(PATH, with_field, struct(oversized.MAX_FIELDS + 6)), `replacing "{field}" was refused`)
+end
+for _, declared in { "struct Proto;", "enum class Kind : int;", "struct Proto \{ int a; \};", "enum class Kind \{ A, B \};" } do
+    expect_none(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 5, `    {declared}\n`)), `"{declared}" was counted as a field`)
+end
+expect_none(heard(PATH, struct(5), struct(6)), "a small type was refused")
+expect_none(heard(PATH, "", FULL, {
+    committed = "",
+    elsewhere = FULL,
+}), "a moved type was refused")
+const WHY = "    // allow(crowded-struct): only the collector reads it\n    int next;\n"
+expect_none(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 5, WHY)), "an accepted field was refused")
+expect(heard(PATH, FULL, struct(oversized.MAX_FIELDS + 5, WHY .. "    int last;\n")), "2 more")
+const RECORD = `type Options = \{\n{table.concat({ for number = 1, 31 give `    field{number}: number,\n` })}\}\n`
+expect(heard("/repo/src/main.luwu", RECORD, RECORD:replace("\}", "    last: number,\n\}")), `"Options" has 32 fields`)
+const RUST_TYPE = `struct State \{\n{table.concat({ for number = 1, 31 give `    field{number}: u8,\n` })}\}\n`
+expect(heard("/repo/src/main.rs", RUST_TYPE, RUST_TYPE:replace("\}", "    last: u8,\n\}")), `"State" has 32 fields`)
+
+return nil

@@ -1,0 +1,4 @@
+const json = require("@std/serde/json")
+const store = require("./store")
+
+store.grow(json.decode("{}") :: store.Box)

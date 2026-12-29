@@ -1,0 +1,271 @@
+--[=[
+    What the gate knows about C++ in Luwu: the error messages users read, and the `luaL_error` calls that structured
+    error variants replace.
+]=]
+const fs = require("@std/fs")
+const config = require("@checks/shared/config")
+const sentences = require("./sentences")
+
+--- Calls whose string arguments are a message a user reads
+const REPORTERS: { string } = {
+    "luaL_error", "luaL_errorL", "luaG_runerror", "luaG_runerrorL", "luaL_argerror", "luaL_argerrorL",
+    "luaL_typeerror", "luaL_typeerrorL", "luaL_argcheck", "luaL_argexpected", "luaG_typeerror", "CompileError::raise",
+    "ParseError::raise", "report", "reportError", "reportExprError", "reportStatError", "reportNameError",
+    "emitWarning",
+}
+
+--- A message shorter than this many words is a name or a fragment
+const MIN_WORDS = 4
+
+--- An error message found in C++ source and the lines that hold it
+export type Message = {
+    first: number,
+    last: number,
+    text: string,
+}
+
+--- What to do about every "Did you mean" an agent writes
+export SUGGESTION_ADVICE = "add its quick fix in this same change, with a test: `addFixToReported` for a parse error, "
+    .. "luwu-lsp's `LintFixes.cpp` for a lint, `CodeAction.cpp` for a type error. A runtime error has none. Then check "
+    .. "whether the wording needs a change: the more important part goes first, which is the rewrite when it says it "
+    .. "all, or what's wrong when the reader has to know that first. Leave wording the user dictated alone. If both "
+    .. "are done, put `// prose: quick fix added` above the message (or `checked` when one exists, or `left for "
+    .. "<branch>` when the fix belongs on a branch above this one) and finish."
+
+--- Marks wording the user dictated. The gate leaves a marked message alone.
+export DICTATED = "prose: user's wording"
+
+--- Whether a line of `lines` from `first` to `last` matches `pattern`
+const function near(lines: { string }, first: number, last: number, pattern: string): boolean
+    for number = math.max(1, first), math.min(#lines, last) do
+        return true if lines[number]:find(pattern)
+    end
+    return false
+end
+
+--- Whether the file at `path` is C or C++
+export function is_native(path: string): boolean
+    return path:match("%.[ch]p?p?$") ~= nil
+end
+
+--- Whether `path` is C++ of the language itself, not a test or another project
+export function is_luwu_source(path: string): boolean
+    const in_luwu = config.luwu_root(path) ~= nil
+    return in_luwu and is_native(path) and not path:contains("/tests/") and not path:contains("/extern/")
+end
+
+const function line_of(source: string, at: number): number
+    const before = source:sub(1, at)
+    local _, count = before:gsub("\n", "\n")
+    return count + 1
+end
+
+--- The end of the quoted string that opens at `from`
+const function quote_end(source: string, from: number): number
+    local at = from + 1
+    while at <= #source do
+        const char = source:sub(at, at)
+        if char == "\\" then
+            at += 2
+            continue
+        end
+        return at if char is "\"" | "\n"
+
+        at += 1
+    end
+    return #source
+end
+
+--- The text of a message with printf specifiers turned into code spans and escapes undone
+const function readable(body: string): string
+    -- allow(unicode): a `printf` specifier is ASCII
+    const text = body
+        :replace("%%", "percent")
+        :gsub("%%[%-+ #0]*[%d%*]*%.?[%d%*]*[hlzj]*[a-zA-Z]", "`code`")
+        :replace("'`code`'", "`code`")
+        -- quoted source in a message is code. A quote after a space opens one, unlike the one in "can't"
+        :replace("\\n", " ")
+        :gsub("\\(.)", "%1")
+    const quoted = (" " .. text):gsub("([%s%(])'([^']-)'", "%1`code`")
+    return (quoted:gsub("%s+", " ")):trim()
+end
+
+@[nolint(LoopConcat)]
+--- The string arguments of the call whose `(` is at `open`, adjacent literals joined, and where the call ends
+const function arguments_of(source: string, open: number): ({ string }, number)
+    const found: { string } = {}
+    local current = ""
+    local depth = 0
+    local at = open
+    const function finish()
+        if current ~= "" then
+            table.insert(found, current)
+        end
+        current = ""
+    end
+
+    while at <= #source do
+        const char = source:sub(at, at)
+        if char == "\"" then
+            const closing = quote_end(source, at)
+            current ..= source:sub(at + 1, closing - 1)
+            at = closing + 1
+            continue
+        end
+        if char == "(" then
+            depth += 1
+        elseif char == ")" then
+            depth -= 1
+        end
+        if not char:match("%s") then
+            finish()
+        end
+        break if depth == 0
+
+        at += 1
+    end
+    finish()
+    return found, at
+end
+
+--[=[
+    The comment an agent writes above a "did you mean" message once it has dealt with the quick fix, followed by what it
+    did: `// prose: quick fix added`, `// prose: quick fix checked` (one exists already), or
+    `// prose: quick fix left for <branch>`. Until then the gate reminds the agent to add one.
+]=]
+export QUICK_FIX = "prose: quick fix "
+
+--[=[
+    Every line of the C++ `source` with a string that says "did you mean" and no `QUICK_FIX` comment in the four lines
+    above it. Reading lines instead of the calls in `REPORTERS` also finds type errors that build their text outside
+    those calls. Wording the user dictated (`DICTATED`) still needs a quick fix.
+]=]
+export function suggestions(source: string): { Message }
+    const lines = source:split("\n")
+    return {
+        for number, line in lines
+        when const code = line:trim()
+        when not code:startswith("//")
+        when const literal = code:match("\"([^\"]*[Dd]id you mean.*)$")
+        when not near(lines, number - 4, number - 1, QUICK_FIX)
+        give {
+            first = number,
+            last = number,
+            text = literal,
+        }
+    }
+end
+
+--- The error messages written in the C++ `source`
+export function messages(source: string): { Message }
+    const found: { Message } = {}
+    const lines = source:split("\n")
+    for _, reporter in REPORTERS do
+        local from = 1
+        while true do
+            const start, open = source:find(`%f[%w_]{reporter}%s*%(`, from)
+            break if not start or not open
+
+            const literals, closed = arguments_of(source, open)
+            const first = line_of(source, start)
+            const last = line_of(source, closed)
+            from = open + 1
+            continue if near(lines, first - 3, first, DICTATED)
+
+            const reported = {
+                for _, literal in literals
+                when sentences.word_count(readable(literal)) >= MIN_WORDS
+                give {
+                    first = first,
+                    last = last,
+                    text = readable(literal),
+                }
+            }
+            table.move(reported, 1, #reported, #found + 1, found) -- appends this call's messages
+        end
+    end
+    return found
+end
+
+--- Whether `line` calls `luaL_error` or `luaG_runerror`. A declaration starts with its return type and isn't a call.
+const function raises(line: string): boolean
+    const code = line:gsub("//.*$", "")
+    -- allow(unicode): the C++ function names are ASCII
+    const calls = code:find("%f[%w_]luaL_errorL?%s*%(") or code:find("%f[%w_]luaG_runerrorL?%s*%(")
+    -- allow(unicode): C++ keywords and macros are ASCII
+    return calls ~= nil and code:find("^%s*[%w_ ]*l_noret") == nil
+end
+
+--- How C++ in a checkout can raise an `Error` variant: with `lua_pusherror`, only with a function inside the VM, or not at all
+export type Structured = "Pushed" | "VmOnly" | "Missing"
+
+--- How C++ in the Luwu checkout at `root` can raise an `Error` variant
+export function structured_errors(root: string): Structured
+    const header = fs.file.try_read(`{root}/VM/include/lua.h`) or ""
+    return "Pushed" if header:contains("lua_pusherror(")
+
+    const classes = fs.file.try_read(`{root}/VM/src/lclass.h`) or ""
+    return if classes:contains("luaR_raisevariant") then "VmOnly" else "Missing"
+end
+
+--[=[
+    The lines of `source` that call `luaL_error` or `luaG_runerror` without an accepting comment. The comment can be on the
+    same line or up to three lines above. A "TODO: replace with Error.X" comment accepts a call only in a checkout
+    without `lua_pusherror`.
+]=]
+export function untracked_raises(source: string, structured: Structured): { string }
+    const lines = source:split("\n")
+    const function is_accepted(number: number): boolean
+        return true if near(lines, number - 3, number, "allow%(structured%-error%):%s*%S")
+        return structured ~= "Pushed" and near(lines, number - 3, number, "TODO: replace with Error%.%u")
+    end
+    return {
+        for number, line in lines
+        when raises(line) and not is_accepted(number)
+        give line:trim()
+    }
+end
+
+--- The untracked raises in `new` that `old` didn't have. Moving or keeping a call adds nothing.
+export function added_raises(old: { string }, new: { string }): { string }
+    const had: { [string]: number? } = {}
+    for _, line in old do
+        had[line] = (had[line] or 0) + 1
+    end
+    const added: { string } = {}
+    for _, line in new do
+        const left = had[line] or 0
+        if left > 0 then
+            had[line] = left - 1
+        else
+            table.insert(added, line)
+        end
+    end
+    return added
+end
+
+--- What the agent is told about new `luaL_error` calls in the file at `path`
+export function raise_advice(path: string, added: { string }, structured: Structured): string
+    const problem = `{path}: don't add \`luaL_error\` or \`luaG_runerror\` calls: {added[1]}`
+    if structured == "Pushed" then
+        return `{problem}\nRaise an \`Error\` variant: push the constructor's arguments, call \`lua_pusherror(L, LUA_ERROR_<VARIANT>, nargs)\`, then `
+            .. "`return lua_raise(L);`. Look up the variants in `VM/include/lua.h`. Inside the VM, use `luaR_raisevariant`. `pcall` still "
+            .. "gets the message as a string and `try` can match the variant. If no variant can work here, put "
+            .. "`// allow(structured-error): <why>` right above the call."
+    end
+
+    const how =
+        if structured == "VmOnly" then
+            "Raise a structured `Error` variant here (`luaR_raisevariant` in libraries, `luaG_raiseerror` in the VM). "
+            .. "`pcall` still gets the message as a string and `try` can match the variant."
+        else
+            "Structured `Error` variants start on `try-expressions`, which this tree doesn't have."
+    return `{problem}\n{how}\nIf the call has to stay as written, say so right `
+        .. "above the call: `// TODO: replace with Error.<Variant> in try-expressions`. Name the variant it should become."
+end
+
+--- What the agent is told when `new` has `luaL_error` calls that aren't among the lines `before`, or nil when it has none
+export function new_raises(path: string, before: { string }, new: string, structured: Structured): string?
+    const added = added_raises(before, untracked_raises(new, structured))
+    return if #added > 0 then raise_advice(path, added, structured) else nil
+end

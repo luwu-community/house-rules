@@ -1,0 +1,151 @@
+--[=[
+    A `Rule`: the text it reads, the kinds of text it applies to and its check for a violation
+]=]
+
+const sentences = require("./sentences")
+
+--[=[
+    What a text is:
+
+    - `"Fix"`: starts with a past-tense verb that names what the change did ("Added a check to ...").
+    - `"Bug"`: names the code with at least one code span.
+    - `"Error"`: an error or lint message, held to more rules than other text.
+    - `"Note"`: anything else.
+]=]
+export type Kind = "Fix" | "Bug" | "Error" | "Note"
+
+--- The kinds of text a rule applies to
+export type Scope = "Always" | "Errors" | "NotErrors" | "Fixes" | "Bugs" | "FixesAndBugs"
+
+--- What a rule is handed: each sentence with its code spans and quoted phrases replaced, or the whole text as written
+export type Reads = "Sentences" | "Text"
+
+--- Whether `words` holds `wanted` from `start` on
+const function matches_at(words: sentences.Words, start: number, wanted: sentences.Words): boolean
+    for offset, word in wanted do
+        return false if words[start + offset - 1] ~= word
+    end
+    return true
+end
+
+--- One thing a sentence or a whole text mustn't do
+export class Rule
+    --- what a refusal calls the rule
+    name: string
+    --- what the writer is told to do before running the check again
+    instruction: string
+    --- a text that breaks the rule. The tests check that the rule flags it.
+    example: string
+    --- whether a sentence or a text breaks the rule
+    breaks: (string) -> boolean
+    scope: Scope = "Always"
+    reads: Reads = "Sentences"
+
+    --- A check for the words of `phrase` next to each other in a sentence
+    function phrase(phrase: string): (string) -> boolean
+        const wanted = sentences.stems(phrase)
+        return function(sentence: string): boolean
+            const found = sentences.stems(sentence)
+            for start = 1, #found - #wanted + 1 do
+                return true if matches_at(found, start, wanted)
+            end
+            return false
+        end
+    end
+
+    --- A check for any one of `phrases`
+    function any_phrase(...: string): (string) -> boolean
+        const checks = {
+            for _, each in { ... }
+            give Rule.phrase(each)
+        }
+        return function(sentence: string): boolean
+            for _, check in checks do
+                return true if check(sentence)
+            end
+            return false
+        end
+    end
+
+    --- A check for a part after a comma whose words satisfy `test`
+    function after_comma(test: ({ string }) -> boolean): (string) -> boolean
+        return function(sentence: string): boolean
+            for _, part in sentences.after_commas(sentence) do
+                return true if test(part)
+            end
+            return false
+        end
+    end
+
+    --- A check for a part after a comma that opens with the words of `phrase`
+    function comma_then(phrase: string): (string) -> boolean
+        const wanted = sentences.lowercase_words(phrase)
+        return Rule.after_comma(function(part: { string }): boolean
+            for index, word in wanted do
+                return false if part[index] ~= word
+            end
+            return true
+        end)
+    end
+
+    --[=[
+        A check for a sentence whose last word is `word`. A given `opener` also has to appear earlier.
+    ]=]
+    function ending(word: string, opener: string?): (string) -> boolean
+        const opens = if opener then Rule.phrase(opener) else nil
+        return function(sentence: string): boolean
+            const found = sentences.lowercase_words(sentence)
+            return false if found[#found] ~= word
+            return opens == nil or opens(sentence)
+        end
+    end
+
+    --- A check for `mark` anywhere in a sentence
+    function containing(mark: string): (string) -> boolean
+        return function(sentence: string): boolean
+            return sentences.normalized(sentence):contains(mark)
+        end
+    end
+
+    --- `breaks`, for sentences of at least `words` words
+    function from_words(words: number, breaks: (string) -> boolean): (string) -> boolean
+        return function(sentence: string): boolean
+            return sentences.word_count(sentence) >= words and breaks(sentence)
+        end
+    end
+
+    function applies_to(self, kind: Kind): boolean
+        return match self.scope
+            case is "Always" then true
+            case is "Errors" then kind == "Error"
+            case is "NotErrors" then kind ~= "Error"
+            case is "Fixes" then kind == "Fix"
+            case is "Bugs" then kind == "Bug"
+            else kind is "Fix" | "Bug"
+    end
+
+    --- A kind of text the rule applies to
+    function example_kind(self): Kind
+        return match self.scope
+            case is "Errors" then "Error"
+            case is "Fixes" | "FixesAndBugs" then "Fix"
+            case is "Bugs" then "Bug"
+            else "Note"
+    end
+
+    --- One line per violation in `text`: the rule's name, the quoted text and the instruction
+    function problems(self, field: string, text: string, kind: Kind): { string }
+        return {} if not self:applies_to(kind)
+
+        const pieces =
+            if self.reads == "Sentences" then
+                sentences.split(text)
+            else
+                { text }
+        return {
+            for _, piece in pieces
+            when self.breaks(piece)
+            give `{field}: [{self.name}] "{piece}" {self.instruction}`
+        }
+    end
+end

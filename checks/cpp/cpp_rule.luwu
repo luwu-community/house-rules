@@ -1,0 +1,38 @@
+--[=[
+    A rule about Luwu's C++, checked on the text of the lines an edit adds
+]=]
+const .{ Source } = require("./cpp_source")
+
+--- What happens to an edit that breaks a rule: it's refused, or the agent hears about it when it finishes
+export type Response = "Refuse" | "Tell"
+
+--- One rule and the C++ its tests check it with
+export class CppRule
+    name: string
+    --- what the writer is told to write instead
+    instruction: string
+    response: Response
+    --- C++ that breaks the rule. The tests check that the rule flags it.
+    example: string
+    --- C++ close to the example that passes
+    passes: string
+    --- a Luau pattern for the paths of the files the rule reads
+    files: string = ""
+    --- whether the rule reads C++ under `tests/` too
+    reads_tests: boolean = false
+    --- whether the rule is only about layout. Those are shown last.
+    is_layout: boolean = false
+    --- whether an added line breaks the rule, for a rule that looks at one line at a time
+    breaks: ((Source, number) -> boolean)? = nil
+    --- the numbers of the added lines that break the rule, for one that doesn't
+    finds: ((Source) -> { number })? = nil
+
+    --- The numbers of the added lines of `source` that break the rule
+    function lines(self, source: Source): { number }
+        const breaks = self.breaks
+        return source:where(breaks) if breaks
+
+        const finds = self.finds or return {}
+        return finds(source)
+    end
+end

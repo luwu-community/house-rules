@@ -1,0 +1,117 @@
+--[=[
+    Finds a list and a map that are filled together and read through each other. The pair is an ordered map written by
+    hand.
+]=]
+
+--- A statement that adds `item` to the list named `list`
+type Append = {
+    list: string,
+    item: string,
+}
+
+--- A statement that writes `map[key] = value`
+type Write = {
+    map: string,
+    key: string,
+    value: string,
+    node: ast.Node,
+}
+
+--- The append `stat` makes, if it's a `table.insert(list, item)` or a `list[#list + 1] = item`
+const function append_of(stat: ast.Node): Append?
+    if stat is ast.Call and stat.callee:source() == "table.insert" then
+        const args = stat.args
+        return nil if #args ~= 2
+
+        const list, item = args:at(1), args:at(2)
+        return {
+            list = list:source(),
+            item = item:source(),
+        }
+    end
+
+    const write = write_of(stat) or return nil
+    return nil if write.key ~= `#{write.map} + 1`
+    return {
+        list = write.map,
+        item = write.value,
+    }
+end
+
+--- The write `stat` makes, if it assigns one value to one index
+function write_of(stat: ast.Node): Write?
+    return nil if not (stat is ast.Assignment)
+
+    const targets, values = stat.targets, stat.values
+    return nil if #targets ~= 1 or #values ~= 1
+
+    const node: ast.Node = stat
+    const target, value = targets:at(1), values:at(1)
+    return nil if not (target is ast.Index)
+    return {
+        map = target.object:source(),
+        key = target.index:source(),
+        value = value:source(),
+        node = node,
+    }
+end
+
+--- Whether a loop over `list` uses its item to index `map`
+const function is_read_through(doc: ast.Document, list: string, map: string): boolean
+    for loop in doc:query(ast.ForStat) do
+        const header = loop.header
+        continue if not (header is ast.ForIn)
+
+        const looped = header.values:at(1)
+        const over = looped:source()
+        continue if over ~= list and over ~= `ipairs({list})`
+
+        const bindings = header.bindings
+        continue if #bindings < 2
+
+        const item = bindings:at(2).name
+        const body = loop.body:source()
+        return true if body:contains(`{map}[{item}]`)
+    end
+    return false
+end
+
+--- Whether the appended list and the written map point at each other
+const function is_pair(doc: ast.Document, append: Append, write: Write): boolean
+    return false if append.list == write.map or append.item ~= write.key
+    return true if write.value:startswith(`#{append.list}`)
+
+    -- a map of `true` only remembers which items the list has
+    const value: string = write.value
+    return false if value is "true" | "nil"
+    return is_read_through(doc, append.list, write.map)
+end
+
+--- The map writes in `block` that pair with a list filled in the same block
+const function pairs_in(doc: ast.Document, block: ast.Block): { ast.Node }
+    const appends: { Append } = {
+        for _, stat in block.body
+        when const append = append_of(stat)
+        give append
+    }
+    const writes: { Write } = {
+        for _, stat in block.body
+        when const write = write_of(stat)
+        give write
+    }
+    return {
+        for _, write in writes
+        for _, append in appends
+        when is_pair(doc, append, write)
+        give write.node
+    }
+end
+
+--- The places where a list and a map make up an ordered map
+export function hand_made(doc: ast.Document): { ast.Node }
+    return {
+        for block in doc:query(ast.Block)
+        for _, node in pairs_in(doc, block)
+        give node
+    }
+end

@@ -1,0 +1,107 @@
+--[=[
+    Runs the code rules over a source file
+]=]
+const allow = require("@checks/shared/allow")
+const rules = require("./code_rules")
+const code_rule = require("./code_rule")
+
+--- One place a code rule is broken
+export class Finding
+    line: number
+    --- the rule's name and the first line of the code that broke it
+    text: string
+    instruction: string
+end
+
+const function finding(rule: code_rule.CodeRule, node: ast.Node): Finding
+    const from = node:location()
+    const source = node:original()
+    const first_line = source:split("\n")[1] or ""
+    return Finding {
+        line = from.line,
+        text = `[{rule.name}] "{first_line:trim()}"`,
+        instruction = rule.instruction,
+    }
+end
+
+--- How to accept code a rule flags, shown with the findings
+export HOW_TO_ALLOW =
+    "To accept one, put `-- allow(<rule>): <why>` on its line or above it. For a whole file, put "
+    .. "`-- allow-file(<rule>): <why>` on a line of its own; `ascii` covers the rules about non-ASCII text."
+
+--- Whether the code on line `number` is accepted by a comment there or in the comments right above it
+const function is_allowed(lines: { string }, number: number, name: string): boolean
+    local above = number
+    while above >= 1 do
+        const line = lines[above]
+        return true if allow.accepts(line, "--", name)
+
+        const code = line:trim()
+        break if above < number and not code:startswith("--")
+
+        above -= 1
+    end
+    return false
+end
+
+type RuleNames = { string }
+
+--- Names in `allow-file` that stand for several rules
+const RULE_GROUPS: { [string]: RuleNames? } = {
+    ascii = { "unicode", "byte-cut" },
+}
+
+--- Adds the rules named in `names`, a comma-separated list, to `allowed`
+const function allow_names(allowed: { [string]: true? }, names: string)
+    for _, written in names:split(",") do
+        const name = written:trim()
+        allowed[name] = true
+
+        const group = RULE_GROUPS[name] or continue
+        for _, rule in group do
+            allowed[rule] = true
+        end
+    end
+end
+
+--[=[
+    The rules turned off by each `allow-file` comment that gives a reason. The comment can be on any line of the file.
+    The top of the file stays free for hot comments.
+]=]
+const function allowed_in_file(lines: { string }): { [string]: true? }
+    const allowed: { [string]: true? } = {}
+    for _, line in lines do
+        const code = line:trim()
+        const names = code:match("^%-%-%s*allow%-file%(([^)]*)%):%s*%S")
+            or continue
+        allow_names(allowed, names)
+    end
+    return allowed
+end
+
+const function findings_in(doc: ast.Document, luwu: boolean, path: string?): { Finding }
+    const found: { Finding } = {}
+    const lines = doc.original:split("\n")
+    const off = allowed_in_file(lines)
+    for _, rule in rules.RULES
+        when luwu or not rule.needs_luwu
+        when not off[rule.name]
+    do
+        const broken = {
+            for _, node in rule.finds(doc, path)
+            when not is_allowed(lines, node:location().line, rule.name)
+            give finding(rule, node)
+        }
+        table.move(broken, 1, #broken, #found + 1, found) -- appends this rule's findings
+    end
+    return found
+end
+
+--- What breaks a code rule in `source`. A file that doesn't parse has no findings: the type checker reports it.
+export function findings(source: string, luwu: boolean, path: string?): { Finding }
+    if ast.parse(source) is Ok(doc) then
+        return findings_in(doc, luwu, path)
+    end
+    return {}
+end
+

@@ -1,0 +1,121 @@
+--[=[
+    Finds `string.sub` calls on text a person reads. `sub` counts bytes, and one character can be several bytes.
+]=]
+
+--- Words in a variable's name that say its value is text a person reads
+const PROSE_NAMES: { [string]: true? } = {
+    answer = true,
+    body = true,
+    caption = true,
+    comment = true,
+    content = true,
+    description = true,
+    heading = true,
+    instruction = true,
+    label = true,
+    line = true,
+    message = true,
+    name = true,
+    note = true,
+    paragraph = true,
+    prose = true,
+    reason = true,
+    reply = true,
+    report = true,
+    say = true,
+    sentence = true,
+    subject = true,
+    summary = true,
+    text = true,
+    title = true,
+    word = true,
+}
+
+--- A `sub` call: the string it cuts and the bounds it passes
+type Cut = {
+    cut: ast.Expr,
+    node: ast.Node,
+}
+
+--- The cut `call` makes, if it's `string.sub(s, ...)` or `s:sub(...)`
+const function cut_of(call: ast.Node): Cut?
+    if call is ast.MethodCall and call.method == "sub" then
+        const node: ast.Node = call
+        return .{ cut = call.object, node }
+    end
+
+    return nil if not (call is ast.Call)
+
+    const callee = call.callee:source()
+    return nil if callee ~= "string.sub" or #call.args < 2
+
+    const node: ast.Node = call
+    return .{ cut = call.args:at(1), node }
+end
+
+--- Whether the name of the cut value says it holds prose, such as `line` or `commit_message`
+const function is_prose(value: ast.Expr): boolean
+    const source = value:source()
+    const last = source:match("([^%.:]*)$") or source
+    for _, word in last:split("_") do
+        const lowercased = word:lowercase()
+        return true if PROSE_NAMES[lowercased]
+    end
+    return false
+end
+
+--- Whether `value` is a `collections.Text`, whose positions already count characters
+const function is_text(value: ast.Expr): boolean
+    return false if not (value is ast.Identifier)
+
+    const binding = value.binding or return false
+    const annotation = binding.annotation
+    return true if annotation and annotation:source() == "Text"
+
+    const initial = binding:initializer() or return false
+    const written = initial:source()
+    return written:startswith("collections.Text")
+end
+
+--- Whether a comment on the line `number`, or in the comments right above it, says the value is ASCII or raw bytes
+const function says_bytes(lines: { string }, number: number): boolean
+    local above = number
+    while above >= 1 do
+        const line = lines[above]
+        const comment = line:match("%-%-.*$")
+        const said = comment and comment:lowercase()
+        return true if said and (said:contains("ascii") or said:contains("byte"))
+
+        const code = line:trim()
+        break if above < number and not code:startswith("--")
+
+        above -= 1
+    end
+    return false
+end
+
+const function is_risky(cut: Cut, lines: { string }): boolean
+    return false if not is_prose(cut.cut) or is_text(cut.cut)
+
+    return not says_bytes(lines, cut.node:location().line)
+end
+
+--- The `sub` calls that could split a character of a text a person reads
+export function byte_cuts(doc: ast.Document): { ast.Node }
+    const lines = doc.original:split("\n")
+    const cuts: { Cut } = {
+        for node in doc:query(ast.Call)
+        when const cut = cut_of(node)
+        give cut
+    }
+    for node in doc:query(ast.MethodCall)
+        when const cut = cut_of(node)
+    do
+        table.insert(cuts, cut)
+    end
+    return {
+        for _, cut in cuts
+        when is_risky(cut, lines)
+        give cut.node
+    }
+end

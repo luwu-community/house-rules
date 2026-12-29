@@ -1,0 +1,110 @@
+--[=[
+    The code rules about classes, traits and enums, nested declarations included
+]=]
+
+--- One member is too few to judge: the declaration is likely unfinished
+const ENOUGH_MEMBERS = 2
+
+--- The access word of each member and constructor parameter of `declaration`
+const function access_words(declaration: ast.ClassLike): { string }
+    const words: { string } = {
+        for _, member in declaration.members
+        give member.access
+    }
+    const params = declaration.params or return words
+    for _, param in params do
+        table.insert(words, param.access or "default")
+    end
+    return words
+end
+
+const function is_all_public(declaration: ast.ClassLike): boolean
+    local public = 0
+    for _, word in access_words(declaration) do
+        return false if word == "private"
+
+        if word == "public" then
+            public += 1
+        end
+    end
+    return public >= ENOUGH_MEMBERS
+end
+
+--- Whether two or more declarations are nested in `declaration` and every one is written with `marker`
+const function all_nested_are(declaration: ast.ClassLike, marker: string): boolean
+    local nested = 0
+    for _, member in declaration.members do
+        continue if not (member is ast.NestedDeclaration)
+        return false if member.marker ~= marker
+
+        nested += 1
+    end
+    return nested >= ENOUGH_MEMBERS
+end
+
+--- The first word of a `PascalCase` name. A run of capitals such as `HTTP` is one word.
+const function first_word(name: string): string
+    const letters: { string } = {
+        for _, letter in collections.Text(name):graphemes()
+        give letter
+    }
+    const function is_upper(index: number): boolean
+        const letter = letters[index] or return false
+        return letter ~= letter:lowercase()
+    end
+    const function is_lower(index: number): boolean
+        const letter = letters[index] or return false
+        return letter ~= letter:uppercase()
+    end
+
+    for index = 2, #letters
+        when is_upper(index)
+        when is_lower(index - 1) or is_lower(index + 1)
+    do
+        return table.concat(letters, "", 1, index - 1)
+    end
+    return name
+end
+
+--- Classes, traits and enums whose `public` words can all be removed
+export function redundant_public(doc: ast.Document): { ast.Node }
+    return {
+        for declaration in doc:query(ast.ClassLike)
+        when is_all_public(declaration)
+        give declaration
+    }
+end
+
+--- Traits that should be enums
+export function traits_of_variants(doc: ast.Document): { ast.Node }
+    return {
+        for declaration in doc:query(ast.Trait)
+        when all_nested_are(declaration, "variant")
+        give declaration
+    }
+end
+
+--- Enums that should be traits
+export function enums_of_associates(doc: ast.Document): { ast.Node }
+    return {
+        for declaration in doc:query(ast.Enum)
+        when all_nested_are(declaration, "associated")
+        give declaration
+    }
+end
+
+--- Each top-level declaration whose name starts with the same word as one above it
+export function shared_prefixes(doc: ast.Document): { ast.Node }
+    const seen: { [string]: true? } = {}
+    const found: { ast.Node } = {}
+    for _, stat in doc.root.body do
+        continue if not (stat implements ast.ClassLike)
+
+        const prefix = first_word(stat.binding.name)
+        if seen[prefix] then
+            table.insert(found, stat)
+        end
+        seen[prefix] = true
+    end
+    return found
+end

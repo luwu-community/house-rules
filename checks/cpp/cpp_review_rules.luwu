@@ -1,0 +1,305 @@
+--[=[
+    Rules from Luwu's review notes: code that fails CI, patterns the notes ban, and comments that point at private notes
+]=]
+-- allow-file(ascii): C++ names, brackets, and keywords are ASCII
+const fs = require("@std/fs")
+const .{ CppRule } = require("./cpp_rule")
+const cpp_source = require("./cpp_source")
+const .{ Source } = cpp_source
+
+type Lines = { number }
+type Body = cpp_source.Body
+
+--- Parameters a function may have on one line
+const MAX_PARAMS_ON_LINE = 3
+--- How far above a `default:` its `switch` can be
+const MAX_SWITCH_LINES = 400
+
+--- `version` compared with a number. The loader's one table of features is where the numbers belong.
+const function is_raw_version(source: Source, number: number): boolean
+    return false if source:capture(number, "%f[%w_]version%s*[<>]=?%s*%d") == nil
+    return false if source.path:contains("/CodeGen/")
+    return source:capture(number, "%f[%w_]features%.%w+%s*=") == nil
+end
+
+--- A new `AstVisitor` in the compiler. `Facts.h` holds the walk that the facts share.
+const function visitors(source: Source): Lines
+    return {} if source.path:endswith("/Facts.h")
+    return source:matching("%f[%w_]struct%s.*[:,]%s*p?u?b?l?i?c?%s*AstVisitor%f[^%w_]")
+end
+
+--[=[
+    A `default:` whose `switch` tests an enum's named values (`case Kind::Name:`). A `switch` over characters, numbers, or
+    opcodes needs a `default`. The enums of IR commands, tokens, and lint codes are
+    exempt because they have hundreds of values.
+]=]
+const function is_enum_default(source: Source, number: number): boolean
+    return false if source:capture(number, "^%s*default:") == nil
+
+    const indent = cpp_source.indent_of(source.lines[number])
+    local names_enum = false
+    for above = number - 1, math.max(1, number - MAX_SWITCH_LINES), -1 do
+        const line = source.lines[above]
+        const at_switch = cpp_source.indent_of(line) <= indent
+        break if at_switch and line:find("^%s*switch%s*%(")
+        continue if not at_switch or not line:find("^%s*case%f[%W]")
+
+        const names_value = line:find("^%s*case [%w_:]+::[%w_]+:") ~= nil and not line:find("%f[%w_]IrCmd::") and not line:find("%f[%w_]Lexeme::")
+            and not line:find("LintWarning::")
+        return false if not names_value
+        names_enum = true
+    end
+    return names_enum
+end
+
+--- The last line where the structured binding on line `declared` is in scope
+const function scope_end(source: Source, body: Body, declared: number): number
+    const indent = cpp_source.indent_of(source.lines[declared])
+    const heads_block = source:capture(declared, "^%s*(for)%f[%W]") or source:capture(declared, "^%s*(if)%f[%W]")
+    const has_braces = (source.lines[declared + 1] or ""):trim() == "{"
+    for number = declared + 1, body.last do
+        const line = source.lines[number]
+        continue if line:trim() == ""
+
+        const depth = cpp_source.indent_of(line)
+        return number if not heads_block and depth < indent
+        return number if heads_block and has_braces and depth <= indent and line:find("^%s*}")
+        return number - 1 if heads_block and not has_braces and depth <= indent
+    end
+    return body.last
+end
+
+--- The arguments that a doctest macro on `code` puts in a lambda, or nil
+const function doctest_message(code: string): string?
+    const whole = code:match("%f[%w_]INFO(%b())") or code:match("%f[%w_]CAPTURE(%b())")
+    return whole if whole
+
+    -- `CHECK_MESSAGE(condition, message)` only puts the message in one
+    const checked = code:match("%f[%w_]%u+_MESSAGE(%b())") or return nil
+    return checked:match("^%([^,]*,(.*)$")
+end
+
+--- The code after a lambda's `[&]` or `[=]` on `code`, or nil
+const function lambda_body(code: string): string?
+    return code:match("%[[&=][^%[%]]*%](%s*[%({].*)$") or code:match("%[[&=][^%[%]]*%](%s*)$")
+end
+
+--- The line that captures the structured binding `name`, between lines `first` and `last`, or nil
+const function capturing_line(source: Source, first: number, last: number, name: string): number?
+    local lambda_indent: number? = nil
+    for number = first, last do
+        const code = source:code(number)
+        continue if not code:find("%S")
+
+        const message = doctest_message(code)
+        return number if message and cpp_source.uses(message, name)
+
+        const indent = cpp_source.indent_of(source.lines[number])
+        if lambda_indent then
+            return number if indent > lambda_indent and cpp_source.uses(code, name)
+            const closed = indent <= lambda_indent and not code:find("^%s*{")
+            lambda_indent = if closed then nil else lambda_indent
+        end
+
+        const inside = lambda_body(code) or continue
+        return number if cpp_source.uses(inside, name)
+        lambda_indent = lambda_indent or indent
+    end
+    return nil
+end
+
+const function captured_bindings(source: Source): Lines
+    return {
+        for _, body in source:touched()
+        for declared = body.open, body.last
+        when const names = source:capture(declared, "%f[%w_]auto[&%s]*%[([%w_, ]+)%]")
+        for _, name in cpp_source.split_arguments(names)
+        when const used = capturing_line(source, declared + 1, scope_end(source, body, declared), name)
+        when source:adds(used) or source:adds(declared)
+        give if source:adds(used) then used else declared
+    }
+end
+
+--- C++ newer than C++11 that the CMake build accepts
+const NEWER_THAN_11: { string } = {
+    "%f[%w_]if constexpr%f[%W]", "std::optional%f[%W]", "std::string_view%f[%W]", "std::variant%f[%W]",
+    "std::make_unique%f[%W]", "%f[%w_]auto[&%s]*%[[%w_, ]+%]", "std::is_[%w_]+_v<", "std::%w+_t<", "inline constexpr%f[%W]",
+    "%f[%w_]if %(auto[^;]*;.*%)", "%[[&=]?%]%s*%([^%)]*%f[%w_]auto%f[%W]",
+}
+
+--- Whether the tree holding the file at `path` builds `VM/` as C++11. Some branches moved it to C++17.
+const function builds_vm_as_11(path: string): boolean
+    const root = path:match("^(.-)/VM/") or return false
+    const makefile = fs.file.try_read(`{root}/Makefile`) or return false
+    return makefile:find("%$%(VM_OBJECTS%): CXXFLAGS%+=%-std=c%+%+11") ~= nil
+end
+
+const function newer_than_vm(source: Source): Lines
+    const found = source:where(function(_: Source, number: number): boolean
+        for _, pattern in NEWER_THAN_11 do
+            return true if source:capture(number, pattern)
+        end
+        return false
+    end)
+    return if #found > 0 and builds_vm_as_11(source.path) then found else {}
+end
+
+--- Whether line `number` names a folder under someone's home folder
+const function names_home(source: Source, number: number): boolean
+    return source.lines[number]:find("/home/%l") ~= nil or source.lines[number]:find("/Users/%a") ~= nil
+end
+
+--- A bare `return nullptr;` in a parse function that gives a node. A comment on the line or right above it explains the null.
+const function gives_null_node(source: Source, number: number): boolean
+    return false if source:capture(number, "^%s*return nullptr;") == nil
+    return false if source.lines[number]:contains("//") or source.lines[number - 1]:find("^%s*//")
+
+    const body = source:body(number) or return false
+    return body.name:find("^parse%u") ~= nil and source:finds(body.first, body.open, "%f[%w_]Ast%w+%*%s*Parser::")
+end
+
+--- A new function whose parameters, more than `MAX_PARAMS_ON_LINE` of them, share its line
+const function crowds_params(source: Source, number: number): boolean
+    const code = source:code(number)
+    const name, inside, rest = code:match("^%s*[%a_][%w_:<>%*&, ]*[%s%*&]([%w_:~]+)(%b())([%w%s]*;?)%s*$")
+    return false if not name or not inside or code:find("^%s*return ") or code:find("^%s*else ")
+
+    const params = cpp_source.split_arguments(inside:sub(2, -2))
+    return false if #params <= MAX_PARAMS_ON_LINE
+    for _, param in params do
+        return false if not param:find("^[%w_:<>%*&, ]+[%s%*&]+[%w_]+%s*=?.*$")
+    end
+
+    const declares = (rest or ""):endswith(";") or (source.lines[number + 1] or ""):trim() == "{"
+    return declares and not source.old:contains(`{name}(`)
+end
+
+--- The rules this module holds
+export RULES: { CppRule } = {
+    CppRule {
+        name = "raw-version",
+        response = "Refuse",
+        instruction = "Add a named feature to the loader's `features` and test that. Bytecode versions are compared with a "
+            .. "number in one place only.",
+        example = "void f(int version)\n{\n    if (version >= 4)\n        load();\n}",
+        passes = "void f(int version)\n{\n    features.typeInfo = version >= 4;\n    if (features.typeInfo)\n        load();\n}",
+        breaks = is_raw_version,
+    },
+    CppRule {
+        name = "compiler-visitor",
+        response = "Refuse",
+        instruction = "Add a fact to the compiler's one walk or query the module index (`Compiler/src/Facts.h`). A separate "
+            .. "`AstVisitor` compiles without a new node kind and skips it.",
+        files = "/Compiler/",
+        example = "struct Finder : AstVisitor\n{\n};",
+        passes = "struct Finder\n{\n    static constexpr const char* kName = \"Finder\";\n};",
+        finds = visitors,
+    },
+    CppRule {
+        name = "enum-default",
+        response = "Refuse",
+        instruction = "List the remaining values as cases and put the fallback after the `switch`. A `default` turns off "
+            .. "`-Wswitch`. That warning fails the build when someone adds a value and forgets this `switch`.",
+        example = "int f(Kind kind)\n{\n    switch (kind)\n    {\n    case Kind::A:\n        return 1;\n    default:\n        return 2;\n    }\n}",
+        passes = "int f(char c)\n{\n    switch (c)\n    {\n    case 'a':\n        return 1;\n    default:\n        return 2;\n    }\n}",
+        breaks = is_enum_default,
+    },
+    CppRule {
+        name = "captured-binding",
+        response = "Refuse",
+        instruction = "Name the pair and use `pair.first`, or copy the binding into a variable first. A C++17 lambda can't "
+            .. "capture a structured binding, and CI's clang rejects it. `INFO`, `CAPTURE`, and `CHECK_MESSAGE` put their "
+            .. "message in a lambda.",
+        reads_tests = true,
+        example = "void f()\n{\n    for (const auto& [name, count] : list)\n    {\n        INFO(name);\n    }\n}",
+        passes = "void f()\n{\n    for (const auto& [name, count] : list)\n        CHECK(name == count);\n    auto g = [&]\n    {\n        return other.name;\n    };\n}",
+        finds = captured_bindings,
+    },
+    CppRule {
+        name = "vm-cxx11",
+        response = "Refuse",
+        instruction = "Write this in C++11. This tree's Makefile builds `VM/` as C++11. `cargo test` and CI reject "
+            .. "newer syntax even though the CMake build passes.",
+        files = "/VM/",
+        example = "void f()\n{\n    if constexpr (sizeof(int) == 4)\n        g();\n}",
+        passes = "void f()\n{\n    if (int* p = g())\n        h(p);\n}",
+        finds = newer_than_vm,
+    },
+    CppRule {
+        name = "generic-error",
+        response = "Refuse",
+        instruction = "Give this error a type of its own in `Analysis/include/Luau/Error.h` that holds the names and "
+            .. "ranges luwu-lsp's quick fix needs. `GenericError` only holds text.",
+        files = "/Analysis/",
+        example = "void f()\n{\n    reportError(GenericError{\"no\"}, location);\n}",
+        passes = "void f()\n{\n    reportError(MissingMember{name}, location);\n    if (get<GenericError>(error))\n        return;\n}",
+        finds = function(source: Source): Lines
+            return source:matching("%f[%w_]GenericError%s*[{%(]")
+        end,
+    },
+    CppRule {
+        name = "may-fail",
+        response = "Refuse",
+        instruction = "Fix the test or the code it tests. No test may be marked `may_fail`: it hides the failure from everyone "
+            .. "who runs the suite.",
+        files = "/tests/",
+        reads_tests = true,
+        example = "TEST_CASE(\"name\" * doctest::may_fail())",
+        passes = "TEST_CASE(\"name\")",
+        finds = function(source: Source): Lines
+            return source:matching("%f[%w_]may_fail%f[%W]")
+        end,
+    },
+    CppRule {
+        name = "private-note",
+        response = "Refuse",
+        instruction = "Cite the RFC's path instead, or say it in the comment. `CLAUDE.md` notes aren't in the repository. "
+            .. "Nobody else can read a note cited here.",
+        reads_tests = true,
+        example = "// see TRAITS.CLAUDE.md",
+        passes = "// see rfcs/classes/traits.md",
+        finds = function(source: Source): Lines
+            return source:comments("CLAUDE%.md")
+        end,
+    },
+    CppRule {
+        name = "flag-tag",
+        response = "Refuse",
+        instruction = "Start the comment with the feature's name and its RFC, like `Luwu Traits (rfcs/classes/traits.md):`. "
+            .. "Flags get renamed and removed.",
+        reads_tests = true,
+        example = "// LuwuGenericNominals: infers the arguments",
+        passes = "// Luwu Traits (rfcs/classes/traits.md): infers the arguments",
+        finds = function(source: Source): Lines
+            return source:comments("^%s*D?e?b?u?g?Luwu%u%w+:%s")
+        end,
+    },
+    CppRule {
+        name = "home-path",
+        response = "Refuse",
+        instruction = "Use a path relative to the repository. This one only exists on one computer.",
+        reads_tests = true,
+        example = "const char* root = \"/home/someone/luwu\";",
+        passes = "const char* root = \"tests/conformance\";",
+        breaks = names_home,
+    },
+    CppRule {
+        name = "null-node",
+        response = "Tell",
+        instruction = "Return an error node (`reportExprError`, `reportStatError`, or `reportTypeError`) instead of a null one, "
+            .. "or say in a comment why the caller never hands it on. Later passes crash on null nodes.",
+        files = "/Ast/src/Parser%.cpp$",
+        example = "AstExpr* Parser::parseTry()\n{\n    return nullptr;\n}",
+        passes = "AstExpr* Parser::parseTry()\n{\n    // the caller parses a call instead\n    return nullptr;\n}",
+        breaks = gives_null_node,
+    },
+    CppRule {
+        name = "crowded-parameters",
+        response = "Tell",
+        instruction = "Put each parameter on a separate line. A new function with more than three gets one per line.",
+        is_layout = true,
+        example = "void draw(int left, int top, int width, int height)\n{\n}",
+        passes = "void draw(int left, int top, int width)\n{\n    paint(left, top, width, height);\n}",
+        breaks = crowds_params,
+    },
+}

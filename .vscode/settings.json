@@ -1,0 +1,41 @@
+{
+  "luwu.fflags.override": {
+    "DebugLuauUserDefinedClasses": "true",
+    "DebugLuwuPoperators": "true",
+    "DebugLuwuMatchExpressions": "true",
+    "DebugLuwuLiteralTypes": "true",
+    "DebugLuwuBuiltinClasses": "true",
+    "DebugLuwuRuntimeTypesLibrary": "true",
+    "DebugLuwuRuntimeAnalysis": "true",
+    "DebugLuwuFFlagsReflection": "true",
+    "DebugLuwuAstLibrary": "true",
+    "DebugLuwuBundles": "true",
+    "DebugLuwuEncourageInline": "true",
+    "DebugLuwuTryExpressions": "true",
+    "DebugLuwuOkOperators": "true",
+    "DebugLuwuIntegers": "true",
+    "DebugLuwuTags": "true",
+    "DebugLuwuNestedDeclarations": "true",
+    "DebugLuwuNamelessFields": "true",
+    "DebugLuwuBufferComparison": "true",
+    "DebugLuwuBufferBatched": "true",
+    "DebugLuwuSerialization": "true",
+    "DebugLuwuUnicodeText": "true",
+    "DebugLuwuUnicodeIdentifiers": "true",
+  },
+  "luau-lsp.fflags.enableNewSolver": true,
+  "luau-lsp.fflags.enableByDefault": true,
+  "workbench.editor.customLabels.patterns": {
+    "**/init.server.luau": "${dirname}",
+    "**/init.luau": "${dirname}",
+    "**/init.client.luau": "${dirname}"
+  },
+  "luau-lsp.platform.type": "standard",
+  "luau-lsp.types.documentationFiles": [
+    "./.seal/typedefs/docs.json"
+  ],
+  "luau-lsp.types.definitionFiles": {
+    "@seal": "./.seal/typedefs/globals.d.luau"
+  },
+  "luau-lsp.inlayHints.parameterNames": "literals"
+}

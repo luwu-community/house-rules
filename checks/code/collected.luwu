@@ -1,0 +1,140 @@
+--[=[
+    Lists and maps that start empty and are filled afterwards. A comprehension often spells one better, or a
+    `collections.Text` when the list holds text.
+]=]
+
+--- A `local` or `const` bound to an empty table, and the statement that declares the binding
+export class Empty
+    declaration: ast.Local
+    binding: ast.Binding
+end
+
+const function as_empty(node: ast.Local): Empty?
+    return nil if #node.bindings ~= 1 or #node.values ~= 1
+
+    const value = node.values:at(1)
+    return nil if not (value is ast.Table) or #value.items ~= 0
+
+    return Empty {
+        declaration = node,
+        binding = node.bindings:at(1),
+    }
+end
+
+--- Every binding declared as `{}`
+export function empties(doc: ast.Document): { Empty }
+    return {
+        for node in doc:query(ast.Local)
+        when const found = as_empty(node)
+        give found
+    }
+end
+
+--- Whether `expr` reads `binding`
+const function is_read_of(expr: ast.Expr?, binding: ast.Binding): boolean
+    return expr is ast.Identifier and expr.binding == binding
+end
+
+--- Whether `call` is `name(binding, ...)`
+const function is_call_on(call: ast.Node?, name: string, binding: ast.Binding): boolean
+    return false if not (call is ast.Call) or call.callee:source() ~= name
+
+    return is_read_of(call.args:get(1), binding)
+end
+
+local only_collects: (ast.Stat, ast.Binding) -> boolean
+
+--- Whether `stat` adds one item to `binding`: `table.insert(t, v)`, `t[k] = v` or `t[k] += v`
+const function adds_item(stat: ast.Stat, binding: ast.Binding): boolean
+    if stat is ast.Call then
+        return #stat.args == 2 and is_call_on(stat, "table.insert", binding)
+    end
+    if stat is ast.Assignment then
+        const target = stat.targets:get(1)
+        return #stat.targets == 1 and target is ast.Index and is_read_of(target.object, binding)
+    end
+    if stat is ast.CompoundAssignment then
+        const target = stat.target
+        return target is ast.Index and is_read_of(target.object, binding)
+    end
+    return false
+end
+
+--- Whether every statement of `block` can be part of a comprehension that collects into `binding`
+const function block_only_collects(block: ast.Block, binding: ast.Binding): boolean
+    for _, stat in block.body do
+        return false if not only_collects(stat, binding)
+    end
+    return true
+end
+
+function only_collects(stat: ast.Stat, binding: ast.Binding): boolean
+    return true if adds_item(stat, binding) or stat is ast.Local
+    return stat.stat is ast.Continue if stat is ast.Guard
+    return block_only_collects(stat.body, binding) if stat is ast.ForStat
+    return block_only_collects(stat.body, binding) if stat is ast.IfStat and stat.elsebody == nil and stat.elseifs == nil
+
+    return false
+end
+
+const function is_inside(node: ast.Node, holder: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        return true if ancestor == holder
+    end
+    return false
+end
+
+--[=[
+    Whether the loop right after `empty` does nothing but fill it, one item at a time. Reading the list anywhere else in
+    the loop rules a comprehension out.
+]=]
+export function is_filled_by_next_loop(empty: Empty): boolean
+    const loop = empty.declaration:next()
+    return false if not (loop is ast.ForStat)
+
+    const reads = {
+        for use in empty.binding:uses()
+        when is_inside(use, loop)
+        give use
+    }
+    return #reads == 1 and block_only_collects(loop.body, empty.binding)
+end
+
+const function is_in_loop(node: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        return true if ancestor implements ast.Loop
+    end
+    return false
+end
+
+--- How one read of a list of strings uses it
+type ListUse = "Append" | "Join" | "Other"
+
+const function list_use(use: ast.Identifier, binding: ast.Binding): ListUse
+    const holder = use:parent()
+    return "Join" if is_call_on(holder, "table.concat", binding)
+    return "Append" if is_call_on(holder, "table.insert", binding)
+
+    return "Other" if not (holder is ast.Index) or not is_read_of(holder.object, binding)
+
+    const assignment = holder:parent()
+    return "Append" if assignment is ast.Assignment and assignment.targets:at(1) == holder
+    return "Other"
+end
+
+--- Whether `empty` is appended to in a loop and then only joined with `table.concat`
+export function is_joined_text(empty: Empty): boolean
+    local joins = 0
+    local appends_in_loop = false
+    for use in empty.binding:uses() do
+        const kind = list_use(use, empty.binding)
+        return false if kind == "Other"
+
+        if kind == "Join" then
+            joins += 1
+        else
+            appends_in_loop = appends_in_loop or is_in_loop(use)
+        end
+    end
+    return joins == 1 and appends_in_loop
+end

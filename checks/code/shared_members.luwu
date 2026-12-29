@@ -1,0 +1,62 @@
+--[=[
+    Finds classes in one module that repeat each other's fields and methods. A trait could hold each repeated member once.
+]=]
+
+--- One shared member doesn't earn a trait
+const SHARED_FOR_A_TRAIT = 2
+
+--- A member's text with every run of whitespace made one space, for comparing members that are indented differently
+const function written(member: ast.Node): string
+    const source = member:source()
+    return (source:gsub("%s+", " ")):trim()
+end
+
+--- The members of one class, as a set of their texts
+type Members = { [string]: true? }
+
+--- The fields and methods of `class`, primary constructor parameters included
+const function members(class_node: ast.ClassLike): Members
+    const found: Members = {
+        for _, member in class_node.members
+        give [written(member)] = true
+    }
+    const params = class_node.params or return found
+    for _, param in params do
+        found[written(param)] = true
+    end
+    return found
+end
+
+--- Whether two classes have enough identical members to share a trait
+const function repeats(members_of_one: Members, members_of_other: Members): boolean
+    local shared = 0
+    for member in members_of_one
+        when members_of_other[member]
+    do
+        shared += 1
+    end
+    return shared >= SHARED_FOR_A_TRAIT
+end
+
+--- Each class that repeats members of a class declared before it
+export function repeated(doc: ast.Document): { ast.Node }
+    const found: { ast.Node } = {}
+    --- the members of each class already seen
+    const earlier: { Members } = {}
+    const classes: { ast.ClassLike } = {
+        for node in doc:query(ast.ClassLike)
+        when node is ast.Class or node is ast.TagClass
+        give node
+    }
+    for _, class_node in classes do
+        const own = members(class_node)
+        for _, other in earlier
+            when repeats(own, other)
+        do
+            table.insert(found, class_node)
+            break
+        end
+        table.insert(earlier, own)
+    end
+    return found
+end

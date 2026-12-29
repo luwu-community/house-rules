@@ -1,0 +1,159 @@
+--[=[
+    Runs the C++ rules over the lines an edit adds to Luwu's C++
+]=]
+const advice_text = require("@checks/shared/advice")
+const allow = require("@checks/shared/allow")
+const config = require("@checks/shared/config")
+const cpp_rule = require("./cpp_rule")
+const cpp_source = require("./cpp_source")
+const rules = require("./cpp_rules")
+const .{ CppRule } = cpp_rule
+const .{ Source } = cpp_source
+
+type Lines = { string }
+
+--- One added line that breaks a rule
+export class Finding(
+    const rule: CppRule,
+    const line: number,
+    --- the line as written, minus the indentation
+    const code: string
+)
+    --- The rule's name, the code, and what to write instead
+    function text(self): string
+        return `[{self.rule.name}] "{self.code}" {self.rule.instruction}`
+    end
+end
+
+--- How to accept C++ that a rule flags, shown with the findings
+export HOW_TO_ALLOW = "If flagged C++ is right as it stands, put `// allow(<rule>): <why>` on its line, above it, or above its "
+    .. "function. The reason has to say why the rule is wrong there."
+
+--- Whether `path` is C++ in a Luwu checkout, tests included
+export function is_checked(path: string): boolean
+    const in_luwu = config.luwu_root(path) ~= nil
+    const is_written_by_hand = not path:contains("/extern/") and not path:contains(".gen.")
+    return in_luwu and path:find("%.[ch]p?p?$") ~= nil and is_written_by_hand
+end
+
+--- Whether a comment on line `number` or in the comments right above it accepts the rule `name`
+const function is_accepted_at(lines: Lines, number: number, name: string): boolean
+    return true if allow.accepts(lines[number], "//", name)
+
+    local above = number - 1
+    while above >= 1 and lines[above]:find("^%s*//") do
+        return true if allow.accepts(lines[above], "//", name)
+        above -= 1
+    end
+    return false
+end
+
+--- Whether a comment at line `number`, or above the function it's in, accepts the rule `name`
+export function is_accepted(source: Source, number: number, name: string): boolean
+    return true if is_accepted_at(source.lines, number, name)
+    const body = source:body(number)
+    return body ~= nil and is_accepted_at(source.lines, body.first, name)
+end
+
+--- The lines that break `rule` and aren't accepted. A rule that raises finds nothing and can't block an edit.
+const function broken_lines(rule: CppRule, source: Source): { number }
+    const ran, lines = pcall(function(): { number }
+        return rule:lines(source)
+    end)
+    return {} if not ran or type(lines) ~= "table"
+
+    return {
+        for _, number in lines
+        when not is_accepted(source, number, rule.name)
+        give number
+    }
+end
+
+--- What breaks a rule on the lines `source` adds
+const function findings_in(source: Source): { Finding }
+    const is_test = source.path:contains("/tests/")
+    return {
+        for _, rule in rules.RULES
+        when rule.reads_tests or not is_test
+        when source.path:find(rule.files)
+        for _, number in broken_lines(rule, source)
+        give Finding(rule, number, source.lines[number]:trim())
+    }
+end
+
+--[=[
+    What breaks a rule in the file at `path` once its content goes from `old` to `new`. An edit that rewords a line which
+    already broke the rule, or moves it, adds nothing.
+]=]
+export function added(path: string, old: string, new: string): { Finding }
+    const old_lines = old:split("\n")
+    const new_lines = new:split("\n")
+    const numbers = cpp_source.added_lines(old_lines, new_lines)
+    return {} if #numbers == 0
+
+    const found = findings_in(Source(path, old, new_lines, numbers))
+    return {} if #found == 0
+
+    const had: { [string]: number? } = {}
+    for _, finding in findings_in(Source(path, "", old_lines, cpp_source.added_lines(new_lines, old_lines))) do
+        had[finding.rule.name] = (had[finding.rule.name] or 0) + 1
+    end
+    const count = {
+        for _, finding in found
+        give [finding.rule.name] += 1
+    }
+    return {
+        for _, finding in found
+        when count[finding.rule.name] > (had[finding.rule.name] or 0)
+        give finding
+    }
+end
+
+--- Whether the line `code` in the file at `path` holding `content` still breaks the rule `name`
+export function still_breaks(path: string, content: string, name: string, code: string): boolean
+    const lines = content:split("\n")
+    const numbers = {
+        for number, line in lines
+        when line:trim() == code
+        give number
+    }
+    for _, finding in findings_in(Source(path, "", lines, numbers)) do
+        return true if finding.rule.name == name
+    end
+    return false
+end
+
+--- The findings whose rule answers with `response`
+export function answered(found: { Finding }, response: cpp_rule.Response): { Finding }
+    return {
+        for _, finding in found
+        when finding.rule.response == response
+        give finding
+    }
+end
+
+--- What the stop hook needs to check `found` again and report what's left
+export function notes(path: string, found: { Finding }): { advice_text.Written }
+    return {
+        for _, finding in found
+        give {
+            path = path,
+            text = finding.code,
+            style = finding:text(),
+            rule = finding.rule.name,
+        }
+    }
+end
+
+--- Whether the rule `name` is only about layout
+export function is_layout(name: string): boolean
+    for _, rule in rules.RULES when rule.name == name do
+        return rule.is_layout
+    end
+    return false
+end
+
+--- What an agent is told about `found` in the file at `path`, or nil when there's nothing
+export function advice(path: string, found: { Finding }): string?
+    return advice_text.listed("C++ rules: fix these first.", { for _, finding in found give `{path}:{finding.line} {finding:text()}` }, HOW_TO_ALLOW)
+end

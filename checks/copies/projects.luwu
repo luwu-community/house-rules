@@ -1,0 +1,385 @@
+--[=[
+    Which files an edited file is compared with when looking for copies. That's the rest of its project except tests and
+    code nobody wrote by hand.
+]=]
+-- allow-file(ascii): paths, not prose
+const fs = require("@std/fs")
+const process = require("@std/process")
+const config = require("@checks/shared/config")
+const copies = require("./copies")
+const languages = require("./languages")
+const origins = require("./origins")
+const unit_index = require("./unit_index")
+
+type Language = languages.Language
+type Listed = unit_index.Listed
+
+--- Files and folders that aren't compared, as `find` patterns: tests, build output, and code from elsewhere
+const SKIPPED: { string } = {
+    ".*", "build", "build-*", "build_*", "target", "dist", "out", "node_modules", "extern", "vendor*", "generated", "logs", "tests", "test",
+    "fixtures", "examples", "fuzz*", "bench*", "corpus", "typedefs", "*.ignore.luwu", "*.ignore.luau", "*.test.*", "*_test.*",
+    "*.spec.*", "*.gen.*", "zz_*", "reviews", "snapshots",
+}
+--- A project with more files than this isn't compared: it's a collection of other people's code
+const MAX_FILES = 3000
+
+--- `SKIPPED` as Luwu patterns. In a `find` pattern only `*` is special.
+const SKIPPED_PATTERNS = {
+    for _, name in SKIPPED
+    give `^{name:gsub("[%.%-%+]", "%%%0"):replace("*", ".*")}$`
+}
+
+--- Whether a file's path says that it's a test, generated, or from elsewhere
+const function is_skipped(path: string): boolean
+    for _, part in path:split("/") do
+        for _, pattern in SKIPPED_PATTERNS when part:find(pattern) do
+            return true
+        end
+    end
+    return false
+end
+
+--- The files that `find` prints for `args`
+const function stamped(args: { string }): { Listed }
+    -- `find` reads `\t` and `\n` itself. The inode, size, and times change when the file does.
+    const words = table.clone(args)
+    table.insert(words, "-printf")
+    table.insert(words, "%p\\t%i %s %T@ %C@\\n")
+    const listed = process.run({
+        program = "find",
+        args = words,
+    })
+    return {
+        for path, stamp in listed.stdout:gmatch("([^\t\n]+)\t([^\n]+)") when stamp
+        give .{ path, stamp }
+    }
+end
+
+--- The files under `folders` whose names match one of `patterns`. A folder called `vendored` is left out.
+const function list(folders: { string }, patterns: { string }, vendored: string?): { Listed }
+    return {} if #folders == 0
+
+    const args = table.clone(folders)
+    const function add(...: string)
+        for _, word in { ... } do
+            table.insert(args, word)
+        end
+    end
+    -- the folders themselves can have a skipped name, like a worktree called `tests`
+    add("-mindepth", "1", "(")
+    for index, name in SKIPPED do
+        if index > 1 then
+            add("-o")
+        end
+        add("-name", name)
+    end
+    if vendored then
+        add("-o", "-name", vendored)
+    end
+    add(")", "-prune", "-o", "-type", "f", "(")
+    for index, pattern in patterns do
+        if index > 1 then
+            add("-o")
+        end
+        add("-name", pattern)
+    end
+    add(")")
+    return stamped(args)
+end
+
+--- Whether `path` is a folder. Asking about something inside a file raises.
+const function is_folder(path: string): boolean
+    const exists = try fs.path.exists(path)
+    return exists is Ok(is true)
+end
+
+--- The `src` and `include` folders of each library in the Luwu checkout at `root`
+const function luwu_folders(root: string): { string }
+    return {
+        for _, folder in fs.listdir(root)
+        when const name = fs.path.child(folder)
+        when not name:contains(".") and not is_skipped(name)
+        for _, kind in { "src", "include" }
+        when is_folder(`{root}/{name}/{kind}`)
+        give `{root}/{name}/{kind}`
+    }
+end
+
+const CPP_FILES = languages.FILES.Cpp
+const LUWU_FILES = languages.FILES.Luwu
+const RUST_FILES = languages.FILES.Rust
+--- The folder with a copy of Luwu in luwu-lsp and mluau
+const VENDORED = "luwu"
+
+--- The checkout of Luwu that holds `path`, or nil
+export function luwu_root(path: string): string?
+    return config.luwu_root(path)
+end
+
+--- The files that one file is compared with
+type Scope = {
+    --- names the cache file
+    name: string,
+    files: { Listed },
+}
+
+const function scope_of(name: string, files: { Listed }): Scope
+    return .{ name, files }
+end
+
+const LSP = config.LUWU_LSP
+
+--- A line that has the text of a search
+export type Hit = {
+    path: string,
+    line: number,
+}
+
+--- The lines with `text`, in any case, in the C++ of the Luwu checkout that holds `path`
+export function lines_with(path: string, text: string): { Hit }
+    const root = luwu_root(path) or return {}
+    const args = { "--no-config", "--no-ignore", "--no-heading", "--with-filename", "--null", "-n", "-i", "-F", "-e", text }
+    for _, pattern in CPP_FILES do
+        table.insert(args, "-g")
+        table.insert(args, pattern)
+    end
+    for _, name in SKIPPED do
+        table.insert(args, "-g")
+        table.insert(args, `!{name}`)
+    end
+    const folders = luwu_folders(root)
+    table.move(folders, 1, #folders, #args + 1, args) -- appends the folders to search
+    const searched = process.run(.{ program = "rg", args })
+    return {
+        for file, line in searched.stdout:gmatch("([^\n%z]+)%z(%d+):")
+        when line
+        give {
+            path = file,
+            line = tonumber(line) or 0,
+        }
+    }
+end
+
+--- The C++ files in the Luwu checkout at `root`
+const function checkout_scope(root: string): Scope
+    return scope_of(`{root}-cpp`, list(luwu_folders(root), CPP_FILES))
+end
+
+--- The C++ files that the file at `path` is compared with: all of `integration`, and luwu-lsp for a file that's in it
+const function cpp_scope(path: string): Scope
+    return checkout_scope(origins.INTEGRATION) if luwu_root(path)
+
+    const folders = luwu_folders(origins.INTEGRATION)
+    table.insert(folders, `{LSP}/src`)
+    return scope_of(`{LSP}-cpp`, list(folders, CPP_FILES))
+end
+
+--- The nearest folder above `path` with a repository in it, or nil
+export function repository_of(path: string): string?
+    local folder = path:match("^(.+)/[^/]+$")
+    while folder and folder ~= config.HOME do
+        return folder if fs.path.exists(`{folder}/.git`)
+
+        folder = folder:match("^(.+)/[^/]+$")
+    end
+    return nil
+end
+
+--- The tools written in Luwu in the Luwu checkout at `root`
+const function tool_scope(root: string): Scope
+    const folders = {
+        for _, name in { "tools", "pipeline.ignore.d" }
+        when is_folder(`{root}/{name}`)
+        give `{root}/{name}`
+    }
+    return scope_of(`{root}-luwu`, list(folders, LUWU_FILES))
+end
+
+--- The Rust files in the Luwu checkout at `root`
+const function rust_scope(root: string): Scope
+    return scope_of(`{root}-rust`, list({ root }, RUST_FILES))
+end
+
+--- What a search of the Luwu checkout at `root` looks through in each language
+const LUWU_SCOPES: { [Language]: (root: string) -> Scope } = {
+    Cpp = checkout_scope,
+    Luwu = tool_scope,
+    Rust = rust_scope,
+}
+
+--- The files in `language` that the file at `path` is compared with
+const function scope_for(path: string, language: Language): Scope?
+    return cpp_scope(path) if language == "Cpp"
+    return LUWU_SCOPES[language](origins.INTEGRATION) if luwu_root(path)
+
+    const root = repository_of(path) or return nil
+    const files = list({ root }, languages.FILES[language], VENDORED)
+    return scope_of(`{root}-{language:casefold()}`, files)
+end
+
+type Records = { unit_index.Record }
+
+--- The index of each scope this run opened. One listing is enough because a hook changes no file.
+const opened: { [string]: unit_index.Index? } = {}
+--- The same for the files that each branch is ahead of `integration` with
+const ahead_units: { [string]: Records? } = {}
+
+const function index_of(scope: Scope?, language: Language): unit_index.Index
+    if scope == nil or #scope.files > MAX_FILES then
+        return unit_index.Index({})
+    end
+
+    const index = opened[scope.name] or unit_index.Index(unit_index.open(scope.name, scope.files, languages.READERS[language]))
+    opened[scope.name] = index
+    return index
+end
+
+--- The files in one language that a search from the folder `root` looks through
+export type Searched = {
+    --- the files in the checkout
+    own: unit_index.Index,
+    --- the files of `integration`, when `root` is another Luwu checkout
+    everywhere: unit_index.Index?,
+}
+
+--- What a search from the checkout at `root` looks through, one for each language it has
+export function searched_from(root: string): { Searched }
+    const luwu = luwu_root(`{root}/`)
+    if luwu == nil then
+        const file = `{root}/src/main`
+        const spoken: { Language } = if root == LSP then { "Luwu", "Rust", "Cpp" } else { "Luwu", "Rust" }
+        return {
+            for _, language in spoken
+            give {
+                own = index_of(scope_for(file, language), language),
+                everywhere = nil,
+            }
+        }
+    end
+
+    const is_integration = luwu == origins.INTEGRATION
+    return {
+        for language, scope in LUWU_SCOPES
+        give {
+            own = index_of(scope(luwu), language),
+            everywhere = if is_integration then nil else index_of(scope(origins.INTEGRATION), language),
+        }
+    }
+end
+
+--- Whether the file at `path` is compared with its project
+export function is_compared(path: string): boolean
+    const root = luwu_root(path)
+    const is_luwu = root ~= nil
+    const place = config.inside(root or LSP, path) or config.inside(config.REPOSITORIES, path) or return false
+    return false if is_skipped(place)
+    return false if path:startswith(`{LSP}/{VENDORED}/`) or path:contains(`/mluau/{VENDORED}/`)
+
+    return match languages.of(path)
+        case is "Cpp" then is_luwu or path:startswith(`{LSP}/src/`)
+        case is "Luwu" then not is_luwu or path:contains("/tools/") or path:contains("/pipeline.ignore.d/")
+        case is "Rust" then true
+        else false
+end
+
+--- What the branch at `worktree` has in one language that `integration` doesn't have yet
+const function branch_units(worktree: string, language: Language): Records
+    const name = `{worktree}-ahead-{language:casefold()}`
+    const known = ahead_units[name]
+    return known if known
+
+    const ahead = {
+        for _, path in origins.ahead_of_integration(worktree)
+        when is_compared(path) and languages.of(path) == language and fs.path.exists(path)
+        give path
+    }
+    const records = unit_index.open(name, if #ahead == 0 then {} else stamped(ahead), languages.READERS[language])
+    ahead_units[name] = records
+    return records
+end
+
+--- The branch in each Luwu worktree this run looked at
+const branches: { [string]: origins.BranchOrigins? } = {}
+
+--- What finds the origin of code that resembles code in the file at `path`
+const function origin_finder(path: string, language: Language, since: string): (copies.Match, copies.Around, copies.Unit) -> copies.Match?
+    const worktree = luwu_root(path)
+    if worktree and worktree ~= origins.INTEGRATION then
+        return function(near: copies.Match, around: copies.Around, unit: copies.Unit): copies.Match?
+            const key = `{worktree} {language}`
+            const found = branches[key] or origins.BranchOrigins(worktree, function(): unit_index.Index
+                return index_of(LUWU_SCOPES[language](worktree), language)
+            end)
+            branches[key] = found
+            return found:origin(near, around, unit)
+        end
+    end
+
+    const root = repository_of(path)
+    local history: origins.History? = nil
+    return function(near: copies.Match): copies.Match?
+        return near if root == nil or not near.path:startswith(`{root}/`)
+
+        const known = history or origins.history_since(root, since)
+        history = known
+        return origins.committed(root, known, near)
+    end
+end
+
+--[=[
+    The contents of the file at `path` on each side of the merge that's open, or of the one that was just committed. There
+    are none without a merge.
+]=]
+const function merge_sides(path: string): { string }
+    const root = repository_of(path) or return {}
+    const is_open = origins.git(root, "rev-parse", "--verify", "--quiet", "MERGE_HEAD") ~= nil
+    const is_committed = origins.git(root, "rev-parse", "--verify", "--quiet", "HEAD^2") ~= nil
+    const sides =
+        if is_open then
+            { "HEAD", "MERGE_HEAD" }
+        elseif is_committed then
+            { "HEAD^1", "HEAD^2" }
+        else
+            {}
+    return {
+        for _, side in sides
+        when const content = origins.git(root, "show", `{side}:{path:sub(#root + 2)}`)
+        give content
+    }
+end
+
+--- What the file at `path` is compared with, or nil when it isn't. Outside Luwu, the work being checked starts at `since`.
+export function project_for(path: string, since: string?): copies.Project?
+    return nil if not is_compared(path)
+
+    const language = languages.of(path) or return nil
+    const is_cpp = language == "Cpp"
+    const worktree = luwu_root(path)
+    -- a project that's compared with itself
+    const is_alone = worktree is nil | origins.INTEGRATION
+    const function find(source: string, first_line: number?): { copies.Unit }
+        return languages.READERS[language](source, first_line)
+    end
+    return {
+        find = find,
+        reads_parts = is_cpp,
+        read = function(file: string): string?
+            return (fs.file.try_read(file))
+        end,
+        open = function(): unit_index.Index
+            return index_of(scope_for(path, language), language)
+        end,
+        includes_edited = is_alone,
+        branch = if is_alone or worktree == nil then nil else function(): Records
+            return branch_units(worktree, language)
+        end,
+        merged = function(): { copies.Unit }
+            return {
+                for _, content in merge_sides(path)
+                for _, unit in find(content)
+                give unit
+            }
+        end,
+        origin = origin_finder(path, language, since or "HEAD"),
+    }
+end

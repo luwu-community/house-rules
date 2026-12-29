@@ -1,0 +1,118 @@
+--[=[
+    Finds module functions that pass one record around as their first parameter. Such a group often reads better as the
+    methods of a class. A record decoded from JSON is left as it is.
+]=]
+const fs = require("@std/fs")
+
+--- The names of the module's type aliases for records
+type Records = { [string]: true? }
+
+--- Whether `annotation` is a table with named properties. Lists and plain maps don't count.
+const function is_record(annotation: ast.Type): boolean
+    if annotation is ast.TableType then
+        return #annotation.props > 0
+    end
+    return false
+end
+
+const function record_aliases(doc: ast.Document): Records
+    return {
+        for _, stat in doc.root.body
+        when stat is ast.TypeAlias and is_record(stat.value)
+        give [stat.name] = true
+    }
+end
+
+--- The record that `stat` takes first, when it's a module function that takes one
+const function first_record(stat: ast.Stat, records: Records): string?
+    return nil if not (stat is ast.LocalFunction) or not stat.isconst
+
+    const first = stat.func.params:get(1) or return nil
+    const annotation = first.binding.annotation or return nil
+    return annotation:source() if is_record(annotation)
+
+    return nil if not (annotation is ast.TypeReference) or annotation.module ~= nil
+    return if records[annotation.name] then annotation.name else nil
+end
+
+--- Adds the name of `annotation` when it refers to a type of the module `from`, or of this one when `from` is nil
+const function add_type_names(names: Records, annotation: ast.Type, from: string?)
+    return if not (annotation is ast.TypeReference)
+
+    const module = annotation.module
+    if from == nil then
+        if module == nil then
+            names[annotation.name] = true
+        end
+        return
+    end
+    const required = (if module then module:module() else nil)
+        or return;
+    if required:endswith(`/{from}`) then
+        names[annotation.name] = true
+    end
+end
+
+--- Adds the type names in `annotation`, those nested in it included
+const function add_all_type_names(names: Records, annotation: ast.Type, from: string?)
+    add_type_names(names, annotation, from)
+    for inner in annotation:query(ast.TypeReference) do
+        add_type_names(names, inner, from)
+    end
+end
+
+--[=[
+    Adds the names of the record types that `doc` casts decoded JSON to. With `from`, only types of the module whose
+    file is named `from` count.
+]=]
+const function add_decoded(names: Records, doc: ast.Document, from: string?)
+    for cast in doc:query(ast.Cast) do
+        const value = cast.expr
+        continue if not (value is ast.Call)
+
+        const callee = value.callee:source()
+        continue if not callee:endswith("decode")
+
+        add_all_type_names(names, cast.annotation, from)
+    end
+end
+
+--- The record types of the module at `path` that it or a module beside it decodes from JSON
+const function decoded_records(doc: ast.Document, path: string?): Records
+    const names: Records = {}
+    add_decoded(names, doc, nil)
+    const file = path or return names
+    const folder = file:match("^(.*)/") or "."
+    const stem = file:match("([^/]+)%.%w+$") or return names
+    for _, other in fs.dir.from(folder):list() when other:endswith(".luwu") or other:endswith(".luau") do
+        const content = fs.file.try_read(other) or continue
+        if ast.parse(content) is Ok(beside) then
+            add_decoded(names, beside, stem)
+        end
+    end
+    return names
+end
+
+--- The first function of every group of two or more that take the same record first
+export function shared_first_parameter(doc: ast.Document, path: string?): { ast.Node }
+    const records = record_aliases(doc)
+    const firsts: { [string]: ast.Node? } = {}
+    const reported: { [string]: true? } = {}
+    const found: { ast.Node } = {}
+    local decoded: Records? = nil
+    for _, stat in doc.root.body do
+        const record = first_record(stat, records) or continue
+        const first = firsts[record]
+        if first == nil then
+            firsts[record] = stat
+        elseif not reported[record] then
+            reported[record] = true
+            const skipped = decoded or decoded_records(doc, path)
+            decoded = skipped
+            if not skipped[record] then
+                table.insert(found, first)
+            end
+        end
+    end
+    return found
+end

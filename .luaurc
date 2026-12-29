@@ -1,0 +1,9 @@
+{
+  "languageMode": "strict",
+  "aliases": {
+    "checks": "./checks/",
+    "extra": "./.seal/extra/",
+    "std": "./.seal/typedefs/std/",
+    "interop": "./.seal/typedefs/interop/"
+  }
+}

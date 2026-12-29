@@ -1,0 +1,281 @@
+--[=[
+    What a rule can see of a C++ file: the lines an edit added, any line with its comments and strings removed, and the
+    function around a line. The files are read as text in Luwu's brace style: a function's braces each stand alone on a line.
+]=]
+-- allow-file(ascii): C++ names, brackets, and keywords are ASCII
+
+--- A function around a line of code
+export type Body = {
+    --- the line its header starts on
+    first: number,
+    --- the line of its opening brace
+    open: number,
+    --- the line of its closing brace
+    last: number,
+    --- its name without the class in front of it
+    name: string,
+    --- each parameter as written
+    params: { string },
+}
+
+--- Words before a `(` that aren't a function's name
+const CONTROL: { [string]: true? } = {
+    ["if"] = true,
+    ["for"] = true,
+    ["while"] = true,
+    ["switch"] = true,
+    ["catch"] = true,
+    ["return"] = true,
+    ["constexpr"] = true,
+}
+
+--- A header longer than this isn't one
+const MAX_HEADER_LINES = 25
+
+--- Replaces the contents of strings and the comments of one line with nothing
+const function without_text(line: string): string
+    -- the middle of a block comment
+    return "" if line:find("^%s*%*%s") or line:find("^%s*%*$")
+
+    const quoted = line:find("[\"'/]") ~= nil
+    return line if not quoted
+
+    -- a digit separator (`1'000`) isn't a quote
+    const bare = line
+        :gsub("(%d)'(%d)", "%1%2")
+        :replace("\\\\", "")
+        :gsub("\\[\"']", "")
+        :gsub("\"[^\"]*\"", "\"\"")
+        :gsub("'[^']*'", "''")
+        :gsub("/%*.-%*/", "")
+        :gsub("//.*$", "")
+    return (bare:gsub("/%*.*$", ""))
+end
+
+--- The comment on `line`, or nil
+const function comment_of(line: string): string?
+    return line:match("//(.*)$") or line:match("/%*(.*)$") or line:match("^%s*%*%s(.*)$")
+end
+
+--- The width of the spaces a line starts with
+export function indent_of(line: string): number
+    const _, last = line:find("^ *")
+    return last or 0
+end
+
+--- Whether `code` uses the variable `name`, not a member of that name
+export function uses(code: string, name: string): boolean
+    local from = 1
+    while true do
+        const at, last = code:find(`%f[%w_]{name}%f[^%w_]`, from)
+        return false if not at or not last
+
+        const before = code:sub(1, at - 1)
+        return true if not before:endswith(".") and not before:endswith("->")
+        from = last + 1
+    end
+end
+
+--- Splits the arguments or parameters in `text` at the commas outside any bracket
+export function split_arguments(text: string): { string }
+    const found: { string } = {}
+    local depth = 0
+    local from = 1
+    local position = 0
+    while true do
+        position = text:find("[%(%)%[%]{}<>,]", position + 1) or break
+
+        const char = text:sub(position, position)
+        if char is "(" | "[" | "{" | "<" then
+            depth += 1
+        elseif char == "," then
+            if depth == 0 then
+                const piece = text:sub(from, position - 1)
+                table.insert(found, piece:trim())
+                from = position + 1
+            end
+        elseif char ~= ">" or text:sub(position - 1, position - 1) ~= "-" then
+            depth -= 1
+        end
+    end
+    const rest = text:sub(from)
+    if rest:trim() ~= "" then
+        table.insert(found, rest:trim())
+    end
+    return found
+end
+
+--- The name and parameters in a function's header, or nil when `header` starts another kind of block
+const function read_header(header: string): (string?, { string })
+    -- the first call-like name that isn't part of an attribute or a macro in front of the function
+    const name, inside = header:match("([%w_:~]+)%s*(%b())")
+    const before = if name then header:match(`^(.-){name:gsub("%p", "%%%0")}%s*%(`) or "" else ""
+    const is_function =
+        name ~= nil
+        and CONTROL[name] == nil
+        and not before:find("[=%[]")
+        and not header:find("^%s*else")
+    if not is_function or name == nil or inside == nil then
+        return nil, {}
+    end
+    return name:match("([%w_~]+)$"), split_arguments(inside:sub(2, -2))
+end
+
+--- A C++ file as an edit leaves it
+export class Source
+    public const path: string
+    public const lines: { string }
+    --- the numbers of the lines the edit added, in order
+    public const added: { number }
+    --- what the file held before the edit
+    public const old: string
+    private const is_added: { [number]: true? }
+    private const code_lines: { [number]: string? } = {}
+    private last_body: Body? = nil
+
+    public function __init(self, path: string, old: string, lines: { string }, added: { number })
+        self.path = path
+        self.old = old
+        self.lines = lines
+        self.added = added
+        self.is_added = {
+            for _, number in added
+            give [number] = true
+        }
+    end
+
+    --- Whether the edit added line `number`
+    public function adds(self, number: number): boolean
+        return self.is_added[number] ~= nil
+    end
+
+    --- Line `number` without its comments and the text of its strings
+    public function code(self, number: number): string
+        const known = self.code_lines[number]
+        return known if known
+
+        const code = without_text(self.lines[number] or "")
+        self.code_lines[number] = code
+        return code
+    end
+
+    --- The first capture of `pattern` in the code of line `number`, or nil
+    public function capture(self, number: number, pattern: string): string?
+        const code = self:code(number)
+        return (code:match(pattern))
+    end
+
+    --- The function whose header ends right above the `{` on line `open`
+    private function body_at(self, open: number): Body?
+        const indent = indent_of(self.lines[open])
+        local header = ""
+        local first = open
+        for number = open - 1, math.max(1, open - MAX_HEADER_LINES), -1 do
+            const code = self:code(number)
+            break if code:find("[;{}]%s*$") or code:find("^%s*$") or code:startswith("#")
+
+            header = `{code} {header}`
+            first = number
+        end
+        const name, params = read_header(header)
+        return nil if name == nil
+
+        local last = open + 1
+        while last < #self.lines do
+            const line = self.lines[last]
+            break if line:find("^ *}") and indent_of(line) == indent
+
+            last += 1
+        end
+        return .{ first, open, last, name, params }
+    end
+
+    --- The function around line `number`. A lambda's code belongs to the function around the lambda.
+    public function body(self, number: number): Body?
+        const recent = self.last_body
+        return recent if recent and number >= recent.first and number <= recent.last
+
+        local indent = indent_of(self.lines[number])
+        for above = number, 1, -1 do
+            const line = self.lines[above]
+            const opens = line:find("^ *{%s*$") ~= nil and (indent_of(line) < indent or above == number)
+            continue if not opens
+
+            indent = indent_of(line)
+            if const body = self:body_at(above) then
+                self.last_body = body
+                return body
+            end
+            break if indent == 0
+        end
+        return nil
+    end
+
+    --- The numbers of the added lines that pass `test`
+    public function where(self, test: (Source, number) -> boolean): { number }
+        return {
+            for _, number in self.added
+            when test(self, number)
+            give number
+        }
+    end
+
+    --- The numbers of the added lines whose code matches `pattern`
+    public function matching(self, pattern: string): { number }
+        return self:where(function(source: Source, number: number): boolean
+            return source:capture(number, pattern) ~= nil
+        end)
+    end
+
+    --- The numbers of the added lines whose comment matches `pattern`
+    public function comments(self, pattern: string): { number }
+        return {
+            for _, number in self.added
+            when const comment = comment_of(self.lines[number])
+            when comment:find(pattern)
+            give number
+        }
+    end
+
+    --- The functions that hold an added line, each once
+    public function touched(self): { Body }
+        const found: { Body } = {}
+        local covered = 0
+        for _, number in self.added when number > covered do
+            const body = self:body(number) or continue
+            covered = body.last
+            table.insert(found, body)
+        end
+        return found
+    end
+
+    --- Whether a line of code from `first` to `last` matches `pattern`
+    public function finds(self, first: number, last: number, pattern: string): boolean
+        for number = math.max(1, first), math.min(#self.lines, last) do
+            const code = self:code(number)
+            return true if code:find(pattern)
+        end
+        return false
+    end
+end
+
+--- The lines of `new` that `old` didn't have, by number. A line that moved or changed its indentation isn't new.
+export function added_lines(old: { string }, new: { string }): { number }
+    const had: { [string]: number? } = {}
+    for _, line in old do
+        const text = line:trim()
+        had[text] = (had[text] or 0) + 1
+    end
+
+    const added: { number } = {}
+    for number, line in new do
+        const text = line:trim()
+        const left = had[text] or 0
+        if left > 0 then
+            had[text] = left - 1
+        elseif text ~= "" then
+            table.insert(added, number)
+        end
+    end
+    return added
+end

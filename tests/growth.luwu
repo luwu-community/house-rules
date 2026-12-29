@@ -1,0 +1,107 @@
+--- Tests for the rules about repeated messages and crowded structs
+const config = require("@checks/shared/config")
+const cpp_growth = require("@checks/cpp/cpp_growth")
+const projects = require("@checks/copies/projects")
+
+const LUWU = config.LUWU
+const CLASS = `{LUWU}/VM/src/lclass.cpp`
+const RESOLVER = `{LUWU}/Analysis/src/TraitResolver.cpp`
+
+--- A project's files by path
+type Files = { [string]: string? }
+
+const function project_of(files: Files): cpp_growth.Project
+    return {
+        read = function(path: string): string?
+            return files[path]
+        end,
+        lines_with = function(_: string, text: string): { projects.Hit }
+            const wanted = text:casefold()
+            return {
+                for path, content in files when content
+                for number, line in content:split("\n") when string.casefold(line):contains(wanted)
+                give .{ path, line = number }
+            }
+        end,
+    }
+end
+
+--- What an agent hears when it finishes after the file at `path` became each of the versions in turn
+const function heard(files: Files, path: string, ...: string): string
+    const now = table.clone(files)
+    const notes = {}
+    for _, new in { ... } do
+        const old = now[path] or ""
+        now[path] = new
+        for _, note in cpp_growth.notes(.{ path, old, new }, project_of(now)) do
+            table.insert(notes, note)
+        end
+    end
+    return table.concat(cpp_growth.remaining(path, notes, project_of(now)), "\n")
+end
+
+const function expect(text: string, ...: string)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `expected {mention} in: {text}`)
+    end
+end
+
+const function expect_none(text: string, why: string)
+    assert(text == "", `{why}: {text}`)
+end
+
+--- A function called `name` that raises the message agents pasted into six checks in lclass.cpp
+const function check(name: string, raise: string?): string
+    const raised = raise or "luaG_runerror(L, \"'%s' is final in trait '%s' and can't be overridden\", a, b);"
+    return `static void {name}(lua_State* L)\n\{\n    if (isfinal({name}s))\n        {raised}\n\}\n`
+end
+
+const FILES: Files = { [CLASS] = check("field"), [RESOLVER] = "" }
+const TWICE = check("field") .. check("method")
+expect(heard(FILES, CLASS, TWICE), "[repeated-message]", `{CLASS}:4`, `{CLASS}:9`, "2 times", "one helper")
+
+-- two pieces of one string, another format, and other letter case are the same message
+const SPLIT = "luaG_runerror(L, \"'%.*s' is Final in trait '%s' \"\n            \"and can't be overridden\", 1, a, b);"
+expect(heard(FILES, CLASS, check("field") .. check("method", SPLIT)), "2 times")
+
+-- another library can't call the helper
+const REPORT = "reportError(location, GenericError{format(\"'%s' is final in trait '%s' and can't be overridden\", a, b)});"
+expect(heard(FILES, RESOLVER, check("resolve", REPORT)), CLASS, "Common header")
+
+const REPEATED: Files = { [CLASS] = TWICE }
+expect_none(heard(REPEATED, CLASS, `{TWICE}int next;\n`), "an edit near a repeat was reported")
+expect_none(heard(REPEATED, CLASS, check("method") .. check("field")), "a moved message was reported")
+expect_none(heard(REPEATED, CLASS, TWICE:replace("isfinal(", "isFinal(")), "an edited check was reported")
+expect_none(heard(FILES, CLASS, TWICE, check("both")), "a repeat that's gone was reported")
+const ACCEPTED = check("method"):replace("        lua", "        // allow(repeated-message): the callers share no header\n        lua")
+expect_none(heard(FILES, CLASS, check("field") .. ACCEPTED), "an accepted repeat was reported")
+const ASSERT = "LUAU_ASSERT(!\"the class has no such member\");"
+expect_none(heard({ [CLASS] = check("a", ASSERT) }, CLASS, check("a", ASSERT) .. check("b", ASSERT)), "an assert was reported")
+const SHORT = "luaG_runerror(L, \"table overflow\");"
+expect_none(heard({ [CLASS] = check("a", SHORT) }, CLASS, check("a", SHORT) .. check("b", SHORT)), "a common phrase was reported")
+
+--- A struct with `count` fields and then `more`
+const function struct(count: number, more: string?): string
+    const fields = table.concat({ for number = 1, count give `    int field{number};\n` })
+    return `typedef struct LuauClass\n\{\n    CommonHeader;\n{fields}{more or ""}\} LuauClass;\n`
+end
+
+const HEADER = `{LUWU}/VM/src/lobject.h`
+const FULL_SIZE = cpp_growth.CROWDED
+const CROWDED: Files = { [HEADER] = struct(FULL_SIZE) }
+const WITH_FILL = struct(FULL_SIZE, "    int fill;\n")
+expect(heard(CROWDED, HEADER, WITH_FILL), "[crowded-struct]", "LuauClass", "21 fields", "new fill")
+expect(heard(CROWDED, HEADER, WITH_FILL, struct(FULL_SIZE, "    int fill;\n    int wrap;\n")), "22 fields with the new fill, wrap")
+expect_none(heard({ [HEADER] = struct(10) }, HEADER, struct(10, "    int fill;\n")), "a small struct was reported")
+
+const FULL: Files = { [HEADER] = struct(30) }
+expect_none(heard(FULL, HEADER, struct(30):replace("field7;", "seventh;")), "a renamed field was reported")
+expect_none(heard(FULL, HEADER, struct(29)), "a removed field was reported")
+expect_none(heard(FULL, HEADER, struct(30, "    void clear();\n")), "a new method was reported")
+expect_none(heard({ [HEADER] = "" }, HEADER, struct(30)), "a struct that may have moved was reported")
+expect_none(heard(FULL, HEADER, struct(30, "    int fill;\n"), struct(28, "    int fill;\n")), "grouped fields were reported")
+const WHY = "    // allow(crowded-struct): nothing else is read by the collector\n    int fill;\n"
+expect_none(heard(FULL, HEADER, struct(30, WHY)), "an accepted field was reported")
+expect(heard(CROWDED, HEADER, struct(FULL_SIZE, WHY .. "    int wrap;\n")), "new wrap")
+
+return nil

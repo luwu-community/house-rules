@@ -1,0 +1,47 @@
+--[=[
+    For callers that aren't written in Luwu: `seal cli/prose.luwu <file> [fix|bug|note]` checks each paragraph of a text
+    file and exits 1 when a rule is broken. In a Luau or Luwu file it checks the comments and the website strings.
+]=]
+const env = require("@std/env")
+const fs = require("@std/fs")
+const process = require("@std/process")
+const output = require("@std/io/output")
+const extract = require("@checks/prose/extract")
+const prose = require("@checks/prose/prose")
+
+const KINDS: { [string]: prose.Kind? } = {
+    fix = "Fix",
+    bug = "Bug",
+    note = "Note",
+}
+
+const path, word = env.args[1], env.args[2] or "note"
+const kind = KINDS[word]
+if not path or not kind then
+    output.ewriteln("usage: seal cli/prose.luwu <file> [fix|bug|note]")
+    process.exit(2)
+end
+
+const text = fs.file.try_read(path)
+if not text then
+    output.ewriteln(`can't read {path}`)
+    process.exit(2)
+end
+
+const is_code = path:endswith(".luwu") or path:endswith(".luau")
+const found =
+    if is_code then
+        {
+            for _, paragraph in extract.paragraphs(path, text)
+            when paragraph.style == nil
+            for _, problem in prose.problems(`{path}:{paragraph.first}`, paragraph.text, kind)
+            give problem
+        }
+    else
+        prose.document_problems(path, text, kind)
+for _, problem in found do
+    print(problem)
+end
+if #found > 0 then
+    process.exit(1)
+end

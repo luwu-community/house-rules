@@ -1,0 +1,95 @@
+--[=[
+    Names that are spelled the wrong way: `snake_case` for values, `PascalCase` for types, classes, traits and the
+    values of a stringleton union
+]=]
+
+const function is_lower(letter: string): boolean
+    return letter ~= letter:uppercase()
+end
+
+const function is_upper(letter: string): boolean
+    return letter ~= letter:lowercase()
+end
+
+--- Whether `name` starts with a lowercase letter, after any leading `_`
+const function starts_lowercase(name: string): boolean
+    for _, letter in collections.Text(name):graphemes() when letter ~= "_" do
+        return is_lower(letter)
+    end
+    return false
+end
+
+const function is_camel_case(binding: ast.Binding): boolean
+    return false if not starts_lowercase(binding.name)
+
+    for _, letter in collections.Text(binding.name):graphemes() do
+        return true if is_upper(letter)
+    end
+    return false
+end
+
+--- Whether `stat` declares a type, class or trait under a lowercase name
+const function is_lowercase_type(stat: ast.Node): boolean
+    return starts_lowercase(stat.name) if stat is ast.TypeAlias
+    return starts_lowercase(stat.binding.name) if stat implements ast.ClassLike
+    return false
+end
+
+--- Whether `node` is inside a declaration the module exports. A library's API spells union values in lowercase.
+const function is_exported(node: ast.Node): boolean
+    for ancestor in node:ancestors() do
+        const source = ancestor:source()
+        return true if source:startswith("export ")
+    end
+    return false
+end
+
+--- Whether a value beside `node` in its union has a hyphen, as CSS keywords such as `flex-start` do
+const function is_outside_spelling(node: ast.SingletonType): boolean
+    const union = node:parent() or return false
+    for other in union:query(ast.SingletonType) do
+        const value = other.value
+        return true if type(value) == "string" and value:contains("-")
+    end
+    return false
+end
+
+--- Whether `node` is a lowercase word in a union of strings
+const function is_lowercase_value(node: ast.SingletonType): boolean
+    const value = node.value
+    return false if type(value) ~= "string" or not starts_lowercase(value)
+    return false if is_exported(node) or is_outside_spelling(node)
+
+    for _, word in collections.Text(value):words(nil, nil, "name") do
+        return tostring(word) == value
+    end
+    return false
+end
+
+--- Every declaration and union value spelled the wrong way
+export function misnamed(doc: ast.Document): { ast.Node }
+    const found: { ast.Node } = {
+        for node in doc:query(ast.Binding)
+        when is_camel_case(node)
+        give node
+    }
+    const types: { ast.Node } = {
+        for node in doc:query(ast.TypeAlias)
+        when is_lowercase_type(node)
+        give node
+    }
+    const classes: { ast.Node } = {
+        for node in doc:query(ast.ClassLike)
+        when is_lowercase_type(node)
+        give node
+    }
+    const values: { ast.Node } = {
+        for node in doc:query(ast.SingletonType)
+        when is_lowercase_value(node)
+        give node
+    }
+    table.move(types, 1, #types, #found + 1, found) -- appends the types
+    table.move(classes, 1, #classes, #found + 1, found) -- appends the classes and traits
+    table.move(values, 1, #values, #found + 1, found) -- appends the union values
+    return found
+end

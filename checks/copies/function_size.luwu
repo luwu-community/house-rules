@@ -1,0 +1,453 @@
+--!optimize 2
+-- allow-file(number-list): positions in a file, read once
+--!native
+--[=[
+    How long and how tangled a function is. A branch adds one to `tangle`, and one more for each branch, loop, or lambda
+    around it. Each arm of a long `switch` is measured apart from the function. A long flat one is easy to read.
+]=]
+-- allow-file(ascii): code tokens, not prose
+const shapes = require("./code_shapes")
+
+type Tokens = shapes.Tokens
+
+--- How big some code is
+export type Size = {
+    --- the lines that have code. Blank lines and comments don't count.
+    lines: number,
+    tangle: number,
+}
+
+--- One arm of a long `switch`, `match`, or `else if` chain, or everything in a function outside such arms
+export type Section = {
+    --- how the arm starts, or "" for the function outside its arms
+    label: string,
+    --- the number of its first line
+    line: number,
+    size: Size,
+}
+
+--- A `switch` or a chain with this many arms is measured arm by arm
+export MANY_ARMS = 8
+
+--- Some code between two tokens, both included
+export type Range = {
+    first: number,
+    last: number,
+    --- how many blocks are around the code
+    nesting: number,
+}
+
+--- The arms of one `switch`, `match`, or chain
+export type Arms = { Range }
+
+--- What the next `{` opens, or the block that's open. Only `Plain` ones don't add to the nesting.
+type BlockKind = "Branch" | "Switch" | "Match" | "Plain"
+
+--- A block or a statement that hasn't ended
+type Open = {
+    kind: BlockKind,
+    --- how many brackets are open around it
+    depth: number,
+    arms: Arms,
+    --- in a `match`, whether the current arm's `=>` came already
+    has_arrow: boolean,
+}
+
+--- A branch and what it adds
+export type Point = {
+    at: number,
+    nesting: number,
+    --- whether it adds only one: an `else`, or an `and` or `or` in a condition
+    is_flat: boolean,
+}
+
+--- The branches in a function, in order, and what it dispatches on
+export type Branches = {
+    points: { Point },
+    dispatches: { Arms },
+}
+
+--- The longest label shown for an arm
+const LONGEST_LABEL = 60
+
+--- What a run over the tokens has seen up to some place. An `#else` goes back to the state at its `#if`.
+type State = {
+    depth: number,
+    blocks: { Open },
+    --- branches whose body hasn't started or has no braces
+    waiting: { Open },
+}
+
+const function copy_of(state: State): State
+    return {
+        depth = state.depth,
+        blocks = table.clone(state.blocks),
+        waiting = table.clone(state.waiting),
+    }
+end
+
+--- Goes over the tokens of one C++ or Rust function to find each branch and arm
+class Walk(
+    private const text: { string },
+    private const at: { number },
+    private const is_rust: boolean,
+    public const points: { Point } = {},
+    public const dispatches: { Arms } = {},
+    private state: State = {
+        depth = 0,
+        blocks = {},
+        waiting = {},
+    },
+    private const saved: { State } = {},
+    --- the `if` chain that ended last at each depth, for the `else` that may follow
+    private const chains: { [number]: Arms? } = {},
+    --- the last `&` or `|` at each depth. A run of the same operator counts once.
+    private const operators: { [number]: string? } = {}
+)
+    private function nesting(self): number
+        const state = self.state
+        local count = #state.waiting
+        for _, block in state.blocks when block.kind ~= "Plain" do
+            count += 1
+        end
+        return count
+    end
+
+    private function point(self, index: number, is_flat: boolean)
+        table.insert(self.points, .{ at = index, nesting = self:nesting(), is_flat })
+    end
+
+    private function wait(self, kind: BlockKind)
+        const state = self.state
+        const open: Open = .{ kind, depth = state.depth, arms = {}, has_arrow = false }
+        table.insert(state.waiting, open)
+    end
+
+    --- Ends the statements at the current depth. The one at `index` is their last token.
+    private function finish(self, index: number)
+        const state = self.state
+        const waiting = state.waiting
+        while #waiting > 0 and waiting[#waiting].depth >= state.depth do
+            table.remove(waiting)
+        end
+        if const arms = self.chains[state.depth] then
+            arms[#arms].last = index
+        end
+        self.operators[state.depth] = nil
+    end
+
+    --- Starts an arm at `index` and ends the one before it
+    private function arm(self, arms: Arms, index: number)
+        if const before = arms[#arms] then
+            before.last = index - 1
+        end
+        table.insert(arms, {
+            first = index,
+            last = index,
+            nesting = self:nesting(),
+        })
+    end
+
+    private function open(self, index: number)
+        const state = self.state
+        const waiting = state.waiting
+        const expected = waiting[#waiting]
+        const plain: Open = {
+            kind = "Plain",
+            depth = state.depth,
+            arms = {},
+            has_arrow = false,
+        }
+        const is_expected = expected ~= nil and expected.depth == state.depth
+        const block: Open = if is_expected then expected else plain
+        if is_expected then
+            table.remove(waiting)
+        end
+        table.insert(state.blocks, block)
+        state.depth += 1
+        if block.kind == "Match" then
+            self:arm(block.arms, index + 1)
+        end
+    end
+
+    private function close(self, index: number)
+        const state = self.state
+        self:finish(index - 1)
+        state.depth = math.max(0, state.depth - 1)
+        const block = table.remove(state.blocks) or return;
+        if const last = block.arms[#block.arms] then
+            last.last = index - 1
+            table.insert(self.dispatches, block.arms)
+        end
+
+        const after = self.text[index + 1]
+        const holder = state.blocks[#state.blocks]
+        if block.kind ~= "Plain" then
+            self:finish(index)
+        end
+        const ends_arm =
+            holder ~= nil
+            and holder.kind == "Match"
+            and holder.has_arrow
+            and not (after is "," | "." | "?" | "}")
+        if ends_arm then
+            self:arm(holder.arms, index + 1)
+            holder.has_arrow = false
+        end
+    end
+
+    --- An `if`, and an `else` with the `if` after it. Gives how many tokens it read.
+    private function branch(self, index: number): number
+        const depth = self.state.depth
+        if self.text[index] == "if" then
+            const arms: Arms = {}
+            self:arm(arms, index)
+            self.chains[depth] = arms
+            table.insert(self.dispatches, arms)
+            self:point(index, false)
+            self:wait("Branch")
+            return 1
+        end
+
+        self:point(index, true)
+        if const arms = self.chains[depth] then
+            self:arm(arms, index)
+        end
+        self:wait("Branch")
+        return if self.text[index + 1] == "if" then 2 else 1
+    end
+
+    --- Whether the `[` at `index` starts a lambda
+    private function is_lambda(self, index: number): boolean
+        const before = self.text[index - 1] or ""
+        const is_index = before is ")" | "]" | "[" or string.find(before, "^[%w_]") ~= nil and before ~= "return"
+        return not self.is_rust and not is_index and self.text[index + 1] ~= "["
+    end
+
+    --- Counts the `&&` or `||` at `index` when it starts a run
+    private function operator(self, index: number)
+        const text, at = self.text, self.at
+        const token = text[index]
+        const is_pair = text[index + 1] == token and at[index + 1] == at[index] + 1
+        const before = text[index - 1] or ""
+        -- `auto&& x` is a reference and `|| x` in Rust is a closure
+        const is_value = string.find(before, "^[%w_\"')%]]") ~= nil and before ~= "auto"
+        return if not is_pair or not is_value
+
+        const depth = self.state.depth
+        if self.operators[depth] ~= token then
+            self.operators[depth] = token
+            self:point(index, true)
+        end
+    end
+
+    --- Starts an arm when the token at `index` is a `case` or `default` of the `switch` around it
+    private function label(self, index: number)
+        const state = self.state
+        const block = state.blocks[#state.blocks]
+        return if block == nil or block.kind ~= "Switch" or block.depth + 1 ~= state.depth
+
+        self:finish(index - 1)
+        const text = self.text
+        const last = block.arms[#block.arms]
+        -- `case A: case B:` is one arm
+        const follows_label = last ~= nil and text[index - 1] == ":" and not self:has_code(last.first, index - 2)
+        if not follows_label then
+            self:arm(block.arms, index)
+        end
+    end
+
+    --- Whether the tokens from `first` to `last` have more in them than labels
+    private function has_code(self, first: number, last: number): boolean
+        for index = first, last when self.text[index] is ";" | "{" do
+            return true
+        end
+        return false
+    end
+
+    --- Handles a `match` arm's `=>` and `,`
+    private function match_mark(self, index: number)
+        const state = self.state
+        const block = state.blocks[#state.blocks]
+        return if block == nil or block.kind ~= "Match" or block.depth + 1 ~= state.depth
+
+        if self.text[index] == ">" and self.text[index - 1] == "=" then
+            block.has_arrow = true
+        elseif self.text[index] == "," and block.has_arrow then
+            self:finish(index)
+            self:arm(block.arms, index + 1)
+            block.has_arrow = false
+        end
+    end
+
+    private function directive(self, token: string)
+        const saved = self.saved
+        if token == "#if" then
+            table.insert(saved, copy_of(self.state))
+        elseif token == "#else" then
+            self.state = if #saved > 0 then copy_of(saved[#saved]) else self.state
+        else
+            table.remove(saved)
+        end
+    end
+
+    --- Reads the token at `index` and gives the index of the next one to read
+    public function step(self, index: number): number
+        const text = self.text
+        const token = text[index]
+        match token
+        case is "{" then
+            self:open(index)
+        case is "}" then
+            self:close(index)
+        case is "(" | "[" then
+            if token == "[" and self:is_lambda(index) then
+                self:wait("Branch")
+            end
+            self.state.depth += 1
+        case is ")" | "]" then
+            const state = self.state
+            const waiting = state.waiting
+            while #waiting > 0 and waiting[#waiting].depth >= state.depth do
+                table.remove(waiting)
+            end
+            self.operators[state.depth] = nil
+            state.depth = math.max(0, state.depth - 1)
+        case is ";" then
+            self:finish(index)
+        case is "if" | "else" then
+            return index + self:branch(index)
+        case is "for" | "while" | "loop" | "catch" then
+            const is_keyword = (token ~= "loop" or self.is_rust) and text[index + 1] ~= "<"
+            if is_keyword then
+                self:point(index, false)
+                self:wait("Branch")
+            end
+        case is "switch" | "match" then
+            if (token == "match") == self.is_rust then
+                self:point(index, false)
+                self:wait(if self.is_rust then "Match" else "Switch")
+            end
+        case is "case" | "default" | "VM_CASE" then
+            self:label(index)
+        case is "?" then
+            if not self.is_rust then
+                self:point(index, false)
+            end
+        case is "&" | "|" then
+            self:operator(index)
+        case is ">" | "," then
+            self:match_mark(index)
+        case is "#if" | "#else" | "#endif" then
+            self:directive(token)
+        else
+        end
+        return index + 1
+    end
+end
+
+--- How the arm in `range` starts, up to its body
+const function label_of(text: { string }, range: Range): string
+    const label = collections.Text()
+    for index = range.first, range.last do
+        const token = text[index]
+        break if #label >= LONGEST_LABEL or token is "{" | ":" | "=" and index > range.first
+
+        const before = text[index - 1] or ""
+        const needs_space =
+            index > range.first
+            and string.find(token, "^[%w_]") ~= nil
+            and string.find(before, "^[%w_]") ~= nil
+        if needs_space then
+            label:push(" ")
+        end
+        label:push(token)
+    end
+    return label:tostring()
+end
+
+--- Splits a function into its long dispatches' arms and the rest, and adds up what's in each
+export function sections_of(tokens: Tokens, first: number, last: number, branches: Branches): { Section }
+    const text = tokens.text
+    const starts: { [number]: Range? } = {
+        for _, arms in branches.dispatches
+        when #arms >= MANY_ARMS
+        for _, range in arms
+        when range.last >= range.first
+        give [range.first] = range
+    }
+
+    type Around = {
+        section: Section,
+        last: number,
+        nesting: number,
+    }
+    const function section(label: string, index: number): Section
+        return .{ label, line = tokens.line[index], size = {
+            lines = 0,
+            tangle = 0,
+        } }
+    end
+    const points = branches.points
+    const whole: Around = .{ section = section("", first), last, nesting = 0 }
+    const around = { whole }
+    const found = { whole.section }
+    local next_point = 1
+    local line = 0
+    for index = first, last do
+        while around[#around].last < index do
+            table.remove(around)
+        end
+        if const range = starts[index] then
+            const arm = section(label_of(text, range), index)
+            table.insert(around, {
+                section = arm,
+                last = math.min(range.last, last),
+                nesting = range.nesting,
+            })
+            table.insert(found, arm)
+        end
+
+        const here = around[#around]
+        const size = here.section.size
+        if tokens.line[index] ~= line then
+            line = tokens.line[index]
+            size.lines += 1
+        end
+        while next_point <= #points and points[next_point].at <= index do
+            const point = points[next_point]
+            size.tangle += if point.is_flat then 1 else 1 + math.max(0, point.nesting - here.nesting)
+            next_point += 1
+        end
+    end
+    return found
+end
+
+--- The sections of the function that all of `tokens` belong to, or none when it has no body. The first is the function itself.
+export function sections(tokens: Tokens, is_rust: boolean): { Section }
+    const text = tokens.text
+    local index = 1
+    local depth = 0
+    -- a brace inside a header's brackets doesn't start the body
+    while index <= #text and not (text[index] == "{" and depth == 0) do
+        const token = text[index]
+        if token is "(" | "[" then
+            depth += 1
+        elseif token is ")" | "]" then
+            depth -= 1
+        end
+        index += 1
+    end
+    return {} if index >= #text
+
+    const first = index + 1
+    const walk = Walk(text, tokens.at, is_rust)
+    index = first
+    while index < #text do
+        index = walk:step(index)
+    end
+    return sections_of(tokens, first, #text - 1, {
+        points = walk.points,
+        dispatches = walk.dispatches,
+    })
+end

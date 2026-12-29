@@ -1,0 +1,170 @@
+--[=[
+    Finds code the project already has: before you write more of it, or in what you just wrote.
+
+        seal cli/copies.luwu names <name or word>... [--in <folder>]
+        seal cli/copies.luwu check [<folder or Luwu branch>] [--since <commit>]
+
+    `names` lists the functions and types that likely do a job, the likeliest first. `check` compares what a branch or a
+    folder's uncommitted changes add with the code that was there before. In Luwu both look at all of `integration`.
+]=]
+-- allow-file(ascii): paths, not prose
+const env = require("@std/env")
+const fs = require("@std/fs")
+const process = require("@std/process")
+const output = require("@std/io/output")
+const config = require("@checks/shared/config")
+const copy_lint = require("@checks/copies/copy_lint")
+const lookup = require("@checks/copies/lookup")
+const origins = require("@checks/copies/origins")
+const projects = require("@checks/copies/projects")
+const unit_index = require("@checks/copies/unit_index")
+
+--- The most results for one search
+const MAX_HITS = 12
+--- A result that scores less than this share of the best one is left out
+const CLOSE_ENOUGH = 0.45
+
+const USAGE = "usage: copies.luwu names <name or word>... [--in <folder>]\n       copies.luwu check [<folder or Luwu branch>] [--since <commit>]"
+
+const function stop(message: string): never
+    output.ewriteln(message)
+    process.exit(2)
+end
+
+type Command = {
+    words: { string },
+    options: { [string]: string? },
+}
+
+--- Splits the words after the command's name from its options
+const function read_command(args: { string }): Command
+    const words: { string } = {}
+    const options: { [string]: string? } = {}
+    local option: string? = nil
+    for index, arg in args when index > 1 do
+        if option then
+            options[option] = arg
+            option = nil
+        elseif arg is "--in" | "--since" then
+            option = arg
+        else
+            table.insert(words, arg)
+        end
+    end
+    return .{ words, options }
+end
+
+--- The checkout of `named`. It can be a folder or a Luwu branch.
+const function checkout_of(named: string): string?
+    const worktree = `{config.LUWU_WORKTREES}/{named}`
+    return worktree if named ~= "" and not named:startswith(".") and fs.path.exists(`{worktree}/.git`)
+
+    const folder = if named:startswith("/") then named else fs.path.normalize(`{fs.path.cwd()}/{named}`)
+    return projects.repository_of(`{folder}/file`)
+end
+
+--- One search result and where to find it
+type Found = {
+    hit: lookup.Hit,
+    where: string,
+}
+
+--- The best results in one language. What only other branches have says which branch.
+const function found_in(searched: projects.Searched, root: string, asked: { string }): { Found }
+    const own = lookup.search(searched.own, asked)
+    const found: { Found } = {
+        for index, hit in own
+        when index <= MAX_HITS
+        give .{ hit, where = "" }
+    }
+    const everywhere = searched.everywhere or return found
+    const known: { [string]: true? } = {
+        for _, place in searched.own:places()
+        give [`{origins.inside(root, place.path)} {place.name}`] = true
+    }
+    const branch = origins.BranchOrigins(root, function(): unit_index.Index
+        return searched.own
+    end)
+    local added = 0
+    for _, hit in lookup.search(everywhere, asked) do
+        break if added == MAX_HITS
+
+        const path = origins.inside(origins.INTEGRATION, hit.place.path)
+        continue if known[`{path} {hit.place.name}`] or branch:dropped(hit.place, path)
+
+        added += 1
+        table.insert(found, .{ hit, where = branch:owner(hit.place, path) or "integration" })
+    end
+    return found
+end
+
+const function show_names(root: string, asked: { string })
+    const all: { Found } = {}
+    for _, searched in projects.searched_from(root) do
+        const found = found_in(searched, root, asked)
+        table.move(found, 1, #found, #all + 1, all) -- appends this language's results
+    end
+    table.sort(all, function(a: Found, b: Found): boolean
+        return a.hit.score > b.hit.score
+    end)
+    if #all == 0 then
+        print(`Nothing in {root} has a name like that. Try the words for what it works on.`)
+        return
+    end
+
+    const least = all[1].hit.score * CLOSE_ENOUGH
+    const shown: { [string]: true? } = {}
+    local count = 0
+    for _, found in all when found.hit.score >= least do
+        const place = found.hit.place
+        const where = if found.where == "" then "" else `  (only on {found.where})`
+        -- overloads are next to each other in the file
+        const key = `{place.path} {place.name}`
+        continue if shown[key]
+
+        shown[key] = true
+        count += 1
+        break if count > MAX_HITS
+
+        print(`{place.path}:{place.line}  {place.name}{where}\n    {lookup.signature_of(place)}`)
+    end
+end
+
+--- Prints what the work in the checkout at `root` repeats. Gives how much that is.
+const function show_copies(root: string, since: string?): number
+    const is_branch = projects.luwu_root(`{root}/`) ~= nil and root ~= origins.INTEGRATION
+    const history = if is_branch and since == nil then
+        origins.branch_history(root)
+    else
+        origins.history_since(root, since or "HEAD")
+    local count = 0
+    for
+        _, file in history:changed_files()
+        when const path = `{root}/{file}`
+        when projects.is_compared(path)
+    do
+        const old = table.concat(history:older_texts(file), "\n")
+        for _, repeated in copy_lint.added(path, old, fs.readfile(path), since) do
+            count += 1
+            print(`{path}:{repeated.unit.line} {repeated:text()}\n`)
+        end
+    end
+    return count
+end
+
+const command = read_command(env.args)
+const asked = command.words
+match env.args[1]
+case is "names" when #asked > 0 then
+    const folder = command.options["--in"] or "."
+    const root = checkout_of(folder) or stop(`{folder} isn't in a repository`)
+    show_names(root, asked)
+case is "check" then
+    const folder = asked[1] or "."
+    const root = checkout_of(folder) or stop(`{folder} isn't in a repository or a Luwu branch`)
+    const count = show_copies(root, command.options["--since"])
+    print(if count == 0 then "No copies found." else `{count} found. {copy_lint.HOW_TO_ALLOW}`)
+    process.exit(if count == 0 then 0 else 1)
+else
+    stop(USAGE)
+end

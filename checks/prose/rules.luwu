@@ -1,0 +1,1052 @@
+--[=[
+    Every rule. To add a flag, add a `Rule` here with an `example` that breaks it: the tests check that every rule flags
+    its example.
+]=]
+const sentences = require("./sentences")
+const .{ Rule } = require("./rule")
+
+--- Nouns for data. Data only stores values: a sentence with one as the subject of a present-tense verb is wrong.
+const DATA_NOUNS: { [string]: true? } = {
+    table = true,
+    value = true,
+    key = true,
+    array = true,
+    string = true,
+    number = true,
+    vector = true,
+    buffer = true,
+    slot = true,
+    constant = true,
+    ["local"] = true,
+    field = true,
+    node = true,
+    object = true,
+    metatable = true,
+    pointer = true,
+    register = true,
+    element = true,
+    entry = true,
+    userdata = true,
+}
+
+--- Prepositions that end in "ing". A phrase that one of them starts after a comma is allowed.
+const ING_PREPOSITIONS: { [string]: true? } = {
+    including = true,
+    excluding = true,
+    regarding = true,
+    concerning = true,
+    -- pronouns that only happen to end in "ing"
+    nothing = true,
+    something = true,
+    anything = true,
+    everything = true,
+}
+
+--- The past-tense verbs a Fix may start with that don't end in "ed"
+const IRREGULAR_PAST: { [string]: true? } = {
+    Made = true,
+    Kept = true,
+    Split = true,
+    Set = true,
+    Gave = true,
+    Put = true,
+    Wrote = true,
+    Rewrote = true,
+    Took = true,
+    Built = true,
+    Rebuilt = true,
+    Cut = true,
+    Ran = true,
+    Let = true,
+}
+
+--- Words a sentence's subject starts with
+const DETERMINERS: { [string]: true? } = {
+    a = true,
+    an = true,
+    the = true,
+    each = true,
+    every = true,
+    its = true,
+    their = true,
+}
+
+--[=[
+    Whether `sentence` opens with a data noun as the subject of a present-tense verb ("A table value clears the
+    constant", "Each fold undoes ...").
+]=]
+const function data_acts(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    return false if not DETERMINERS[found[1] or ""]
+
+    -- the noun is second, or third after a word describing it
+    for position = 2, 3 do
+        const noun = found[position] or ""
+        const verb = found[position + 1] or ""
+        const present_tense = verb:endswith("s") and not verb:contains("'") and verb ~= "is" and verb ~= "was" and verb ~= "has"
+        return true if present_tense and (DATA_NOUNS[noun] or DATA_NOUNS[noun:gsub("s$", "")])
+    end
+    return false
+end
+
+--- Whether `word` reads as a past-tense verb
+const function is_past_tense(word: string): boolean
+    const lowercased = word:lowercase()
+    const capitalized = word ~= lowercased and lowercased:endswith("ed")
+    return capitalized or IRREGULAR_PAST[word] ~= nil
+end
+
+--- Openers that point back at an earlier sentence. A first sentence has none to point at.
+const POINTING_OPENERS: { [string]: true? } = {
+    it = true,
+    they = true,
+    them = true,
+    these = true,
+    those = true,
+}
+
+--- Verbs that make an opening "this" or "that" stand alone. "This release" isn't flagged: it names a thing.
+const BARE_VERBS: { [string]: true? } = {
+    is = true,
+    was = true,
+    breaks = true,
+    broke = true,
+    fixes = true,
+    fixed = true,
+    adds = true,
+    makes = true,
+    means = true,
+    lets = true,
+    causes = true,
+    happens = true,
+}
+
+--- Nouns for the text a reader is looking at. "This is a security audit" says what "this" is.
+const TEXT_NOUNS: { [string]: true? } = {
+    audit = true,
+    changelog = true,
+    document = true,
+    guide = true,
+    list = true,
+    page = true,
+    pr = true,
+    release = true,
+    report = true,
+    rfc = true,
+    summary = true,
+}
+
+--- Words that end the noun phrase after "This is a"
+const PHRASE_ENDS: { [string]: true? } = {
+    about = true,
+    ["for"] = true,
+    from = true,
+    ["in"] = true,
+    of = true,
+    on = true,
+    that = true,
+    to = true,
+    via = true,
+    which = true,
+    with = true,
+}
+
+--- Whether an opening sentence introduces the text it starts, like "This is a scheduled security audit of the parser"
+const function introduces_text(words: { string }): boolean
+    const introduces = words[1] == "this" and words[2] == "is" and words[3] is "a" | "an" | "the"
+    return false if not introduces
+
+    for index = 4, #words do
+        const word = words[index]
+        const ends_phrase = index == #words or PHRASE_ENDS[words[index + 1]] ~= nil
+        return TEXT_NOUNS[word] ~= nil if ends_phrase
+    end
+    return false
+end
+
+--[=[
+    Whether the first sentence of `text` opens with a word that names nothing yet. Later sentences can point at an
+    earlier one, and whether they do so clearly is for the writer to judge.
+]=]
+const function opens_undefined(text: string): boolean
+    const first = sentences.split(text)[1] or return false
+    const found = sentences.lowercase_words(first)
+    const opener = found[1] or return false
+    return true if POINTING_OPENERS[opener]
+
+    const points = opener is "this" | "that" and not introduces_text(found)
+    return points and BARE_VERBS[found[2] or ""] ~= nil
+end
+
+--- Verbs an instruction to the user starts with
+const FIX_VERBS: { [string]: true? } = {
+    write = true,
+    use = true,
+    move = true,
+    add = true,
+    remove = true,
+    put = true,
+    replace = true,
+    wrap = true,
+    rename = true,
+    declare = true,
+    mark = true,
+    change = true,
+}
+
+--[=[
+    Whether an error message explains at length before it says what to do. A "Did you mean" may come after the
+    statement of what's wrong.
+]=]
+const function fix_is_buried(text: string): boolean
+    local clauses = 0
+    const prose = sentences
+        .without_code(text)
+        :replace("...", "")
+    for clause in prose:gmatch("[^%.;:?!]+") do
+        const words = clause
+            :trim()
+            :lowercase()
+            :gsub("^elsewhere,? ", "")
+            :gsub("^instead,? ", "")
+        continue if words == ""
+        return false if words:startswith("did you mean")
+
+        clauses += 1
+        const opener = sentences.words(words)[1]
+        return clauses >= 3 if opener ~= nil and FIX_VERBS[opener]
+    end
+    return false
+end
+
+--- The add-on clause openers that are banned after a comma, each with an example
+type AddOn = { word: string, example: string }
+
+const ADD_ON_EXAMPLES: { AddOn } = {
+    {
+        word = "with",
+        example = "The site has a footer, with link columns.",
+    },
+    {
+        word = "which",
+        example = "The parser stores children, which costs memory.",
+    },
+    {
+        word = "so",
+        example = "The table is frozen, so writes fail.",
+    },
+    {
+        word = "without",
+        example = "The call returns, without a value.",
+    },
+    {
+        word = "making",
+        example = "The pass runs once, making builds faster.",
+    },
+    {
+        word = "meaning",
+        example = "The flag is off, meaning nothing changes.",
+    },
+    {
+        word = "where",
+        example = "Open the file, where the rules are listed.",
+    },
+    {
+        word = "thus",
+        example = "The value is nil, thus the call fails.",
+    },
+    {
+        word = "hence",
+        example = "The value is nil, hence the error.",
+    },
+}
+
+--- Whether `own` follows a possessive, as in `the class's own`
+const function possessive_own(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for index, word in found do
+        return true if word:endswith("'s") and found[index + 1] == "own"
+    end
+    return false
+end
+
+--- Verbs ending in "s" that don't make a thing act on what it owns
+const NOT_ACTING: { [string]: true? } = {
+    is = true,
+    was = true,
+    has = true,
+    does = true,
+    keeps = true,
+}
+
+--- Words ending in "s" that aren't verbs and can come right before "its", as in "unless its name is empty"
+const NOT_VERBS: { [string]: true? } = {
+    across = true,
+    always = true,
+    besides = true,
+    perhaps = true,
+    plus = true,
+    regardless = true,
+    sometimes = true,
+    this = true,
+    thus = true,
+    towards = true,
+    unless = true,
+    versus = true,
+    whereas = true,
+}
+
+--- Whether a sentence puts a verb ending in "s" right before the word "its"
+const function verbs_its(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for index, word in found do
+        const is_verb = index > 1 and #word > 3 and word:endswith("s") and not word:endswith("'s") and not NOT_VERBS[word]
+        const acts = is_verb and not NOT_ACTING[word]
+        return true if acts and found[index + 1] == "its"
+    end
+    return false
+end
+
+--- Whether a sentence says something "brings X with it"
+const function brings_with_it(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for index, word in found do
+        return true if word == "with" and found[index + 2] == "with" and found[index + 3] == "it"
+    end
+    return false
+end
+
+--- How a sentence starts when it was cut off the end of the sentence before it to get rid of a comma
+const CUT_OFF_OPENERS: { string } = {
+    "that lets ",
+    "that way ",
+    "that's why ",
+    "that is why ",
+    "that means ",
+    "that adds ",
+    "that allows ",
+    "this lets ",
+    "this means ",
+    "this way ",
+    "which ",
+}
+
+--- Whether `opening` reads "you can <verb> them" or "you can <verb> it". Those words hang on the sentence before.
+const function you_can_them(opening: { string }): boolean
+    return opening[1] == "you" and opening[2] == "can" and opening[4] is "them" | "it"
+end
+
+--- Whether a later sentence of `text` opens with one of `CUT_OFF_OPENERS`
+const function splits_off_clause(text: string): boolean
+    for index, sentence in sentences.split(text)
+        when index > 1
+    do
+        const found = sentences.lowercase_words(sentence)
+        return true if you_can_them(found)
+
+        const opening = table.concat(found, " ") .. " "
+        for _, opener in CUT_OFF_OPENERS
+            when opening:startswith(opener)
+        do
+            return true
+        end
+    end
+    return false
+end
+
+--- Words that open an introductory phrase, whose comma doesn't start a list
+const INTRODUCTIONS: { [string]: true? } = {
+    after = true,
+    at = true,
+    before = true,
+    by = true,
+    ["for"] = true,
+    ["if"] = true,
+    ["in"] = true,
+    on = true,
+    otherwise = true,
+    so = true,
+    when = true,
+    with = true,
+    without = true,
+}
+
+--- Words that open a new step or clause after a comma. An "and" behind one of these words doesn't end a list.
+const NOT_LIST_ITEMS: { [string]: true? } = {
+    ["and"] = true,
+    as = true,
+    because = true,
+    but = true,
+    how = true,
+    like = true,
+    ["or"] = true,
+    once = true,
+    such = true,
+    whose = true,
+    so = true,
+    ["then"] = true,
+    which = true,
+}
+
+--- Whether the comma before the part `index` separates items of a list: the part before it is short
+const function ends_a_list(parts: { sentences.Words }, index: number): boolean
+    const previous = parts[index - 1]
+    const opening = parts[1][1]
+    return index > 2
+        and #previous <= 6
+        and not (index == 3 and opening ~= nil and INTRODUCTIONS[opening])
+end
+
+--- The words of each comma-separated part of `sentence`
+const function parts_of(sentence: string): { sentences.Words }
+    return {
+        for _, part in sentences.normalized(sentence):split(",")
+        give sentences.lowercase_words(part)
+    }
+end
+
+--- Whether part `index` of a sentence is a clause that opens with "and". The last item of a list doesn't count.
+const function opens_and_clause(parts: { sentences.Words }, index: number): boolean
+    const part = parts[index]
+    return
+        part[1] == "and"
+        and part[3] ~= nil
+        and part[3]:endswith("s")
+        and (part[2] == "so" or not ends_a_list(parts, index))
+end
+
+--- Whether `sentence` adds a clause that opens with "and"
+const function tacks_on_and_clause(sentence: string): boolean
+    const parts = parts_of(sentence)
+    for index in parts
+        when index > 1
+        when opens_and_clause(parts, index)
+    do
+        return true
+    end
+    return false
+end
+
+--- Whether the words of `part` end a list of three or more that has no comma before its "and" or "or"
+const function lacks_oxford_comma(part: sentences.Words): boolean
+    const first = part[1] or return false
+    return false if NOT_LIST_ITEMS[first]
+
+    for index, word in part
+        when word is "and" | "or"
+    do
+        return index > 1 and index <= 7 and index < #part
+    end
+    return false
+end
+
+--- Words that open a clause in front of the main one, such as "to" and "because"
+const CLAUSE_OPENERS: { [string]: true? } = {
+    because = true,
+    once = true,
+    since = true,
+    to = true,
+    unless = true,
+    when = true,
+    whenever = true,
+}
+
+--- Whether `part` is the short last item of a list that has its comma, as in ", and contributing"
+const function closes_list(part: sentences.Words?): boolean
+    const words = part or return false
+    return words[1] is "and" | "or" and #words <= 4
+end
+
+--- Whether a list in `sentence` is missing the comma before its last item
+const function misses_oxford_comma(sentence: string): boolean
+    const parts = parts_of(sentence)
+    const opening = parts[1][1] or return false
+    const first_list_part = if INTRODUCTIONS[opening] or CLAUSE_OPENERS[opening] then 3 else 2
+    for index, part in parts
+        when index >= first_list_part
+        -- a comma before "including" starts a new list: two items after the word are only a pair
+        when not ING_PREPOSITIONS[part[1] or ""]
+        when lacks_oxford_comma(part)
+        when not closes_list(parts[index + 1])
+    do
+        return true
+    end
+    return false
+end
+
+--- Storage that a value can literally occupy, such as a register
+const STORAGE: { [string]: true? } = {
+    memory = true,
+    register = true,
+    registers = true,
+    heap = true,
+    stack = true,
+}
+
+--- Whether `sentence` uses the verb "live" figuratively, for a place that stores no values
+const function lives_somewhere_figurative(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for index, word in found
+        when word is "live" | "lives"
+        when found[index + 1] == "in"
+    do
+        -- the place is named within the next three words, as in "lives in the host's memory"
+        const near = table.move(found, index + 2, index + 4, 1, {})
+        const stored = { for _, place in near when STORAGE[place] give place }
+        return true if #stored == 0
+    end
+    return false
+end
+
+--- Whether `sentence` opens with a code span doing one thing and then has "and" with a second span doing another
+const function pairs_code_examples(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    const second = found[2]
+    return false if found[1] ~= "code" or not second or not second:endswith("s")
+
+    const doing = {
+        for index, word in found
+        when word == "code"
+        when const verb = found[index + 1]
+        when verb:endswith("s")
+        give index
+    }
+    return false if #doing >= 3
+
+    for index, word in found
+        when word == "and"
+        when found[index + 1] == "code"
+    do
+        const verb = found[index + 2]
+        return true if verb and verb:endswith("s")
+    end
+    return false
+end
+
+--- Prepositions and words like "too" that finish off a thin sentence about what something "takes"
+const AFTER_TAKE: { [string]: true? } = {
+    after = true,
+    also = true,
+    along = true,
+    from = true,
+    ["in"] = true,
+    of = true,
+    off = true,
+    on = true,
+    out = true,
+    over = true,
+    to = true,
+    too = true,
+    up = true,
+    with = true,
+}
+
+--- Whether `sentence` is a short one built on "take" with a preposition or "too" after it
+const function says_little_with_take(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    return false if #found > 10
+
+    local taken = false
+    for _, word in found do
+        return true if taken and AFTER_TAKE[word]
+        taken = taken or word is "take" | "takes"
+    end
+    return false
+end
+
+--- Past participles that don't end in "ed"
+const IRREGULAR_PARTICIPLES: { [string]: true? } = {
+    built = true,
+    caught = true,
+    cut = true,
+    drawn = true,
+    found = true,
+    given = true,
+    held = true,
+    hidden = true,
+    kept = true,
+    left = true,
+    lost = true,
+    made = true,
+    put = true,
+    read = true,
+    run = true,
+    sent = true,
+    shown = true,
+    taken = true,
+    thrown = true,
+    written = true,
+}
+
+--- Words that can sit between "is" and the participle of a passive verb
+const PASSIVE_ADVERBS: { [string]: true? } = {
+    always = true,
+    also = true,
+    ["not"] = true,
+    never = true,
+    ["then"] = true,
+}
+
+--- Whether `sentence` puts a passive verb right after "take" or "takes"
+const function passive_after_take(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for index, word in found
+        when word is "take" | "takes" | "took"
+        when found[index + 1] is "is" | "are" | "was" | "were" | "gets" | "get"
+    do
+        const after = found[index + 2] or ""
+        const verb = if PASSIVE_ADVERBS[after] then found[index + 3] or "" else after
+        return true if verb:endswith("ed") or IRREGULAR_PARTICIPLES[verb]
+    end
+    return false
+end
+
+--- Whether `sentence` misuses the possessive before "own" (allowed after "give" or "gives")
+const function claims_own(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    local giving = false
+    for index, word in found do
+        return true if word == "its" and found[index + 1] == "own" and not giving
+        giving = giving or word is "give" | "gives"
+    end
+    return false
+end
+
+--- Whether `sentence` ends on "them", other than in "expanding them", the usual phrase about printing types
+const function trails_them(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    return found[#found] == "them" and found[#found - 1] ~= "expanding"
+end
+
+--- Words before "as" that make "as X reads it" say when something happens, like "as soon as the loader reads it"
+const TIME_BEFORE_AS: { [string]: true? } = {
+    soon = true,
+    long = true,
+    often = true,
+}
+
+--- The most words a name takes up between "as" and "reads" in "as X reads it"
+const LONGEST_READER = 4
+
+--- Whether `sentence` describes a thing "as X reads it" or "as X reads them"
+const function as_someone_reads(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    for
+        index, word in found
+        when word == "reads"
+        when found[index + 1] is "it" | "them"
+    do
+        for before = index - 2, math.max(index - LONGEST_READER - 1, 1), -1 do
+            break if found[before] is "and" | "or" | "but"
+            continue if found[before] ~= "as"
+
+            const previous = found[before - 1]
+            return previous == nil or not TIME_BEFORE_AS[previous]
+        end
+    end
+    return false
+end
+
+--[=[
+    A "which" clause that starts with one of these verbs describes the thing right before it. With other verbs, "which"
+    often means everything before the comma, as in "stores children, which costs memory".
+]=]
+const WHICH_VERBS: { [string]: true? } = {
+    are = true,
+    can = true,
+    contains = true,
+    defaults = true,
+    has = true,
+    have = true,
+    holds = true,
+    is = true,
+    may = true,
+    must = true,
+    shows = true,
+    means = true,
+    includes = true,
+    returns = true,
+    counts = true,
+}
+
+--- Whether `sentence` adds a "which" clause whose verb isn't in `WHICH_VERBS`
+const function adds_which_clause(sentence: string): boolean
+    const lower = sentences.normalized(sentence):lowercase()
+    return false if lower:contains(", and how ") or lower:contains(", and what ") or lower:contains(", and which ")
+
+    for index, part in sentences.normalized(sentence):split(",")
+        when index > 1
+    do
+        const found = sentences.lowercase_words(part)
+        return true if found[1] == "which" and not WHICH_VERBS[found[2] or ""]
+    end
+    return false
+end
+
+--- Whether a list of "-ing" phrases ends in `sentence`, as in "its branches, building it, and testing it"
+const function lists_ing_phrases(sentence: string): boolean
+    for index, part in sentences.normalized(sentence):split(",")
+        when index > 1
+    do
+        const found = sentences.lowercase_words(part)
+        return true if found[1] == "and" and found[2] and found[2]:endswith("ing")
+    end
+    return false
+end
+
+--- Whether `sentence` adds an "-ing" clause that isn't one item of a list
+const function adds_ing_clause(sentence: string): boolean
+    return false if lists_ing_phrases(sentence)
+
+    for index, part in sentences.normalized(sentence):split(",")
+        when index > 1
+    do
+        const found = sentences.lowercase_words(part)
+        return true if found[2] and found[1]:endswith("ing") and not ING_PREPOSITIONS[found[1]]
+    end
+    return false
+end
+
+--- Whether `sentence` closes on a "the way" phrase, other than "the way you'd"
+const function ends_on_the_way(sentence: string): boolean
+    return Rule.ending("it", "the way")(sentence) and not sentence:contains("the way you'd")
+end
+
+--- Whether a "like" phrase closes the last comma-separated part of `sentence`
+const function ends_on_like(sentence: string): boolean
+    const parts = sentences.normalized(sentence):split(",")
+    return Rule.ending("it", "like")(tostring(parts[#parts]))
+end
+
+--- Tells the agent not to answer a flagged clause with a full stop
+const KEEP_JOINED = "Keep one sentence: don't cut the clause off with a full stop"
+
+--- Words that join another full clause to a sentence after a comma
+const JOINING: { [string]: true? } = {
+    because = true,
+    but = true,
+    since = true,
+    so = true,
+    which = true,
+    ["while"] = true,
+}
+--- A sentence with this many joined clauses is a run-on
+const RUN_ON = 3
+
+--- Whether `sentence` joins so many clauses with commas that a reader loses track
+const function runs_on(sentence: string): boolean
+    const parts = parts_of(sentence)
+    local joined = 0
+    for index, part in parts
+        when index > 1
+    do
+        const joins = JOINING[part[1] or ""] or opens_and_clause(parts, index)
+        if joins then
+            joined += 1
+        end
+    end
+    return joined >= RUN_ON
+end
+
+const ADD_ON_RULES: { Rule } = {
+    for _, add_on in ADD_ON_EXAMPLES do
+        const is_so = add_on.word == "so"
+        const instruction =
+            if is_so then
+                "a \", so ...\" clause often adds an unrelated fact, skips a step, or puts the main point last: reread the whole "
+                    .. "paragraph and rewrite it to explain the missing step and lead with the main point. Cutting the clause off "
+                    .. "with a full stop leaves the same hole"
+            else
+                `reword the ", {add_on.word} ..." clause to say how the two facts connect: remove the comma, join them with `
+                    .. `"because" or with "and" and a named subject, or drop a clause that repeats the text. {KEEP_JOINED}`
+        const comma = if add_on.word == "which" then adds_which_clause else Rule.comma_then(add_on.word)
+        give Rule {
+            name = `comma-{add_on.word}`,
+            instruction = instruction,
+            example = add_on.example,
+            breaks = comma,
+        }
+}
+
+const PATTERN_RULES: { Rule } = {
+    Rule {
+        name = "comma-and-it",
+        breaks = Rule.comma_then("and it"),
+        instruction = `name the thing instead of "it", as in ", and the pass frees the list", or share the subject, as in "runs and frees the list". {KEEP_JOINED}`,
+        example = "The pass runs, and it frees the list.",
+    },
+    Rule {
+        name = "comma-and-they",
+        breaks = Rule.comma_then("and they"),
+        instruction = `name the things instead of "they", or share the subject, as in "are private and stay that way". {KEEP_JOINED}`,
+        example = "The fields are private, and they stay that way.",
+    },
+    Rule {
+        name = "comma-and-clause",
+        breaks = tacks_on_and_clause,
+        instruction = "say one thing per sentence in an error, with what to do first",
+        example = "The file loads, and nothing checks the header.",
+        scope = "Errors",
+    },
+    Rule {
+        name = "comma-ing",
+        breaks = adds_ing_clause,
+        instruction = `reword the ", <verb>ing ..." clause to say who does it, as in "returns early and skips the check". {KEEP_JOINED}`,
+        example = "The call returns early, skipping the check.",
+    },
+    Rule {
+        name = "comma-the-ing",
+        breaks = Rule.after_comma(function(part: { string }): boolean
+            return part[1] == "the" and part[3] ~= nil and part[2]:endswith("ing")
+        end),
+        instruction = "drop the add-on clause after the comma",
+        example = "The loader reads a header, the remaining bytes follow.",
+    },
+    Rule {
+        name = "error-pronoun",
+        breaks = Rule.phrase("it"),
+        instruction = "name the thing instead of \"it\": a reader of an error has only the message",
+        example = "The class is sealed, so it can't be extended.",
+        scope = "Errors",
+    },
+    Rule {
+        name = "error-plural-pronoun",
+        breaks = Rule.any_phrase("they", "them"),
+        instruction = "name the things instead of \"they\" or \"them\"",
+        example = "Private fields are hidden and they can't be read here.",
+        scope = "Errors",
+    },
+    Rule {
+        name = "error-vague-word",
+        breaks = Rule.phrase("something"),
+        instruction = "say which value, name or kind the message means instead of \"something\"",
+        example = "Expected something else after this keyword.",
+        scope = "Errors",
+    },
+    Rule {
+        name = "error-semicolon",
+        breaks = Rule.containing(";"),
+        instruction = "don't chain clauses with \";\" in an error: put what to do first, say what's wrong once and drop "
+            .. "the justification",
+        example = "Move the type pack to the end; nothing can follow the type pack.",
+        scope = "Errors",
+    },
+    Rule {
+        name = "table-field",
+        breaks = Rule.any_phrase("table field", "table fields", "table's field", "table's fields", "field of a table", "fields of a table", "field on a table"),
+        instruction = "a table has properties: say \"property\", and keep \"field\" for classes, objects and traits",
+        example = "Setting a table field to nil deletes it.",
+    },
+    Rule {
+        name = "its-own",
+        breaks = claims_own,
+        instruction = "drop \"own\": say \"the class's methods\" or \"a separate heading\"",
+        example = "Each object has its own values.",
+    },
+    Rule {
+        name = "their-own",
+        breaks = Rule.phrase("their own"),
+        instruction = "drop \"own\": say \"the class's methods\" or \"a separate heading\"",
+        example = "The fields have their own slots.",
+    },
+    Rule {
+        name = "possessive-own",
+        breaks = possessive_own,
+        instruction = "drop \"own\": say \"the class's methods\" or \"a separate heading\"",
+        example = "The class's own methods run first.",
+    },
+    Rule {
+        name = "wins",
+        breaks = Rule.any_phrase("win", "wins"),
+        instruction = "don't say \"X wins\": say what happens",
+        example = "The project setting wins.",
+    },
+    Rule {
+        name = "keeps-its",
+        breaks = Rule.phrase("keeps its"),
+        instruction = "don't say \"X keeps its Y\": say what happens (\"stores\", \"isn't part of\")",
+        example = "The parser keeps its children.",
+    },
+    Rule {
+        name = "verbs-its",
+        breaks = verbs_its,
+        instruction = "don't say \"X lists its Y\": name the Y and whose it is (\"write the traits a trait needs after 'needs'\")",
+        example = "A trait lists its needed traits after the name.",
+    },
+    Rule {
+        name = "lives-in",
+        breaks = lives_somewhere_figurative,
+        instruction = "don't say \"Y lives in Z\": say \"is in\" or what the code does",
+        example = "The code lives in src.",
+    },
+    Rule {
+        name = "with-it",
+        breaks = brings_with_it,
+        instruction = "don't say \"brings/carries X with it\": say what happens",
+        example = "The error comes with position with it.",
+    },
+    Rule {
+        name = "for-free",
+        breaks = Rule.phrase("for free"),
+        instruction = "cut the quip \"for free\"",
+        example = "You get hashing for free.",
+    },
+    Rule {
+        name = "in-the-order",
+        breaks = Rule.phrase("in the order"),
+        instruction = "drop the \"in the order ...\" clause or name the order (\"alphabetical\")",
+        example = "Methods are listed in the order the menu shows.",
+    },
+    Rule {
+        name = "trailing-the-way",
+        breaks = ends_on_the_way,
+        instruction = "don't end on \"the way X does it\": state the fact or show it after a colon",
+        example = "Parentheses split the object the way the constructor builds it.",
+    },
+    Rule {
+        name = "trailing-like",
+        breaks = ends_on_like,
+        instruction = "don't end on \"like X does it\": state the fact or show it after a colon",
+        example = "Patterns bind like the constructor takes it.",
+    },
+    Rule {
+        name = "as-x-reads-it",
+        breaks = as_someone_reads,
+        instruction = "don't say \"as X reads it\": say what the thing is or what it holds",
+        example = "A parameter as luwu-lsp reads it.",
+    },
+    Rule {
+        name = "trailing-as-them",
+        breaks = Rule.ending("them", "as"),
+        instruction = "don't end on \"as X does them\": state the fact or show it after a colon",
+        example = "Values bind in pairs as the caller passes them.",
+    },
+    Rule {
+        name = "trailing-them",
+        breaks = trails_them,
+        instruction = "don't end a sentence on \"them\": name the thing",
+        example = "Classes and Traits explains how to write them.",
+    },
+    Rule {
+        name = "errors-explain",
+        breaks = Rule.any_phrase("errors explain", "messages explain"),
+        instruction = "don't have errors explain things: say when the reader sees the explanation, as in \"When an error "
+            .. "uses jargon, a Help note under it explains the term\"",
+        example = "Errors explain their jargon in a Help note.",
+    },
+    Rule {
+        name = "covers-that",
+        breaks = Rule.phrase("covers that"),
+        instruction = "cut the filler pointer sentence",
+        example = "The traits page covers that.",
+    },
+    Rule {
+        name = "has-the-details",
+        breaks = Rule.phrase("has the details"),
+        instruction = "cut the filler pointer sentence",
+        example = "The RFC has the details.",
+    },
+}
+
+const STRUCTURE_RULES: { Rule } = {
+    Rule {
+        name = "run-on",
+        instruction = "too many clauses are joined with commas: keep the ones that belong together in one sentence, and give "
+            .. "the rest a sentence that says something complete",
+        example = "The file loads, but the header is old, so the loader stops, because the versions differ.",
+        breaks = runs_on,
+        scope = "NotErrors",
+    },
+    Rule {
+        name = "short-take",
+        instruction = "a short \"X takes Y too\" sentence says little: say what the reader can write or do, as in "
+            .. "\"You can add a suffix to a hexadecimal or binary literal\"",
+        example = "Hexadecimal and binary literals take suffixes too.",
+        breaks = says_little_with_take,
+    },
+    Rule {
+        name = "passive-after-take",
+        instruction = "don't make what something \"takes\" the subject of a passive verb: say who does it and when, as "
+            .. "in \"If no arm matches the error, `try` raises it again\"",
+        example = "Any error that no arm takes is raised again.",
+        breaks = passive_after_take,
+    },
+    Rule {
+        name = "paired-code-examples",
+        instruction = "two code names each doing their own thing: tell the reader what to do with them, as in \"Click "
+            .. "`[Health]` to open the trait or `[math.max]` to open the library docs\"",
+        example = "`[Health]` jumps to the trait and `[math.max]` links to the library docs.",
+        breaks = pairs_code_examples,
+    },
+    Rule {
+        name = "oxford-comma",
+        instruction = "put a comma before the \"and\" or \"or\" that ends a list of three or more",
+        example = "The tool reads classes, traits and enums.",
+        breaks = misses_oxford_comma,
+    },
+    Rule {
+        name = "split-add-on",
+        instruction = "join this back to the sentence before it: a clear \", because ...\" or \", and <subject> ...\" clause "
+            .. "is fine",
+        example = "Both hold a document. That lets a tool read the parts of a file that parse.",
+        breaks = splits_off_clause,
+        reads = "Text",
+    },
+    Rule {
+        name = "undefined-opener",
+        instruction = "opens with a word that points at nothing: nothing comes before it, so name the thing and say "
+            .. "what it is",
+        example = "It failed to load.",
+        breaks = opens_undefined,
+        reads = "Text",
+    },
+    Rule {
+        name = "error-fix-first",
+        instruction = "buries what the user can do: lead with it. A specific rewrite reads as \"Did you mean '...'?\" "
+            .. "and ships with a luwu-lsp quick fix",
+        example = "A value goes here. The parser read a name. Another line follows. Write a number.",
+        breaks = fix_is_buried,
+        scope = "Errors",
+        reads = "Text",
+    },
+    Rule {
+        name = "data-acts",
+        instruction = "makes data act. Tables and values only store things: make the code that does it the subject "
+            .. "(\"`resize` allocated ...\", \"Changed `lua_weakref` to ...\")",
+        example = "Added a check. A table value clears the constant.",
+        breaks = data_acts,
+        scope = "FixesAndBugs",
+    },
+    Rule {
+        name = "fix-past-tense",
+        instruction = "start with a past-tense verb saying what the change did to which code (\"Added a check to "
+            .. "`luaH_resizearray` that ...\", \"Moved the operand loads in ... before ...\")",
+        example = "The check is in `luaH_resizearray`.",
+        breaks = function(text: string): boolean
+            -- A commit subject's `fix(scope):` comes before a sentence that starts in lowercase
+            -- allow(unicode): commit types and the English past-tense verbs this rule accepts are ASCII
+            const sentence = string.gsub(text, "^%l+%b():%s+(%l)", string.upper)
+            return not is_past_tense(sentences.words(sentence)[1] or "")
+        end,
+        scope = "Fixes",
+        reads = "Text",
+    },
+    Rule {
+        name = "bug-names-code",
+        instruction = "name the code that went wrong in a code span (a function, instruction or library call) and say "
+            .. "what it did and what broke",
+        example = "The loader read past the end.",
+        breaks = function(text: string): boolean
+            return not text:contains("`")
+        end,
+        scope = "Bugs",
+        reads = "Text",
+    },
+}
+
+--- Every prose rule. Flags are listed in this order.
+export RULES: { Rule } = {
+    for _, group in { ADD_ON_RULES, PATTERN_RULES, STRUCTURE_RULES }
+    for _, rule in group
+    give rule
+}

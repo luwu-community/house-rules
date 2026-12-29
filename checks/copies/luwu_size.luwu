@@ -1,0 +1,146 @@
+--[=[
+    How long and how tangled each function of a Luwu or Luau file is, counted the way `function_size.luwu` counts C++
+]=]
+-- allow-file(ascii): code tokens, not prose
+const function_size = require("./function_size")
+const luwu_units = require("./luwu_units")
+
+type Range = function_size.Range
+type Point = function_size.Point
+type Arms = function_size.Arms
+
+--- A named function and what it's made of
+export type Sized = {
+    --- the number of the line that the function's declaration starts on
+    line: number,
+    last_line: number,
+    sections: { function_size.Section },
+}
+
+--- What makes the code inside it harder to follow
+const function is_nesting(node: ast.Node): boolean
+    return node is ast.IfStat | ast.IfExpr | ast.MatchStat | ast.MatchExpr | ast.ForStat | ast.WhileStat
+        | ast.RepeatStat | ast.Comprehension | ast.Function
+end
+
+--- How many branches, loops, and functions are around `node` inside `func`
+const function nesting_of(node: ast.Node, func: ast.Function): number
+    local count = 0
+    for holder in node:ancestors() do
+        break if holder == func
+        if is_nesting(holder) then
+            count += 1
+        end
+    end
+    return count
+end
+
+--- Finds the token that starts at a place in the file
+class Places(
+    private const at: { number },
+    private const starts: { number }
+)
+    --- The index of the first token that starts at `location` or after it
+    public function index(self, location: ast.Location): number
+        const byte = self.starts[location.line] + location.column - 1
+        local low, high = 1, #self.at + 1
+        while low < high do
+            const middle = (low + high) // 2
+            if self.at[middle] < byte then
+                low = middle + 1
+            else
+                high = middle
+            end
+        end
+        return low
+    end
+
+    --- The first token of `node` and the last one
+    public function range(self, node: ast.Node): (number, number)
+        const first, last = node:location()
+        return self:index(first), self:index(last) - 1
+    end
+end
+
+--- Whether `node` is an `and` or `or` that doesn't continue a run of the same operator
+const function starts_run(node: ast.Binary): boolean
+    return false if not (node.op is "and" | "or")
+
+    const holder = node:parent()
+    return not (holder is ast.Binary and holder.op == node.op)
+end
+
+--- What the branches in `func` add
+const function points_in(func: ast.Function, places: Places): { Point }
+    const points: { Point } = {}
+    const function add(node: ast.Node, is_flat: boolean)
+        const at = places:range(node)
+        table.insert(points, .{ at, nesting = nesting_of(node, func), is_flat })
+    end
+    for node in func.body:query(ast.Node) do
+        if node is ast.Function then
+            continue
+        elseif is_nesting(node) then
+            add(node, false)
+        elseif node is ast.Guard | ast.ElseIfStat | ast.ElseIfExpr then
+            add(node, true)
+        elseif node is ast.Binary and starts_run(node) then
+            add(node, true)
+        end
+
+        if node is ast.IfStat and node.elsebody then
+            add(node.elsebody, true)
+        elseif node is ast.IfExpr then
+            add(node.elsevalue, true)
+        end
+    end
+    table.sort(points, function(a: Point, b: Point): boolean
+        return a.at < b.at
+    end)
+    return points
+end
+
+--- The arms of each `match` and `elseif` chain in `func`
+const function dispatches_in(func: ast.Function, places: Places): { Arms }
+    const function range_of(node: ast.Node, nesting: number): Range
+        const first, last = places:range(node)
+        return .{ first, last, nesting }
+    end
+    const found: { Arms } = {}
+    for node in func.body:query(ast.Branching) do
+        const nesting = nesting_of(node, func) + 1
+        if node is ast.IfStat then
+            const elseifs = node.elseifs or continue
+            table.insert(found, { for _, arm in elseifs give range_of(arm, nesting) })
+        elseif node is ast.MatchStat then
+            table.insert(found, { for _, arm in node.arms give range_of(arm, nesting) })
+        elseif node is ast.MatchExpr then
+            table.insert(found, { for _, arm in node.arms give range_of(arm, nesting) })
+        end
+    end
+    return found
+end
+
+--- The size of every function in `source`, or none when it doesn't parse
+export function find(source: string): { Sized }
+    const parsed = ast.parse(source)
+    const doc = parsed:ok() or return {}
+    const tokens = luwu_units.placed_tokens(source)
+    const places = Places(tokens.at, luwu_units.line_starts(source))
+    return {
+        for func in doc:query(ast.Function) do
+            const declared, ends = (func:parent() or func):location()
+            const first, last = places:range(func.body)
+            const branches = {
+                points = points_in(func, places),
+                dispatches = dispatches_in(func, places),
+            }
+            const sections: { function_size.Section } =
+                if last < first then {} else function_size.sections_of(tokens, first, last, branches)
+            give {
+                line = declared.line,
+                last_line = ends.line,
+                sections = sections,
+            }
+    }
+end

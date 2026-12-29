@@ -1,0 +1,562 @@
+--[=[
+    Compares each function and type that an edit writes with every other one in the project. A copy has nearly the same
+    code or fields. A related one uses the same rare names or words and may do the same job in different code.
+]=]
+-- allow-file(ascii): byte offsets of code tokens, not prose
+const shapes = require("./code_shapes")
+const unit_index = require("./unit_index")
+
+type Shape = shapes.Shape
+--- A function or type in the project
+export type Unit = shapes.Unit
+type Index = unit_index.Index
+
+--- What an edit does to one file
+export type Change = {
+    path: string,
+    old: string,
+    new: string,
+}
+
+--- What reads the units of one language, and the project an edit is compared with
+export type Project = {
+    --- the units in some code whose first line has the given number
+    find: (source: string, first_line: number?) -> { Unit },
+    --- whether a part of a file that ends where nothing is open can be read without the rest
+    reads_parts: boolean,
+    --- the units of the whole project
+    open: () -> Index,
+    --- what's in a file now
+    read: (path: string) -> string?,
+    --- whether the edited file itself is among the files it's compared with
+    includes_edited: boolean,
+    --- the files that the edited branch changed after `integration` last merged it, if it has any. Only the same code counts.
+    branch: (() -> { unit_index.Record })?,
+    --- the units that the edited file has on each side of a git merge. Nil when there is no merge.
+    merged: (() -> { Unit })?,
+    --- the match of a written unit with the place to find it, or nil when it's part of the work being checked
+    origin: (near: Match, around: Around, unit: Unit) -> Match?,
+}
+
+--- What's in the edited file besides the new units
+export type Around = {
+    --- the changed part of the file on disk
+    hole: unit_index.Hole,
+    --- the units in that part that the change keeps
+    kept: { Unit },
+    --- the units that the change writes
+    written: { Unit },
+}
+
+--- How two units compare
+export type Comparison = {
+    --- how much of the code or fields of both is the same, from 0 to 1
+    same: number,
+    --- how much of the other unit is in the written one, and the other way around
+    inside: number,
+    covered: number,
+    --- how alike the words they use are
+    alike: number,
+    --- how much of what the other unit's words are worth is in the written one
+    held: number,
+    --- the rare names and words both use, the rarest first
+    words: { string },
+    --- the rare values both name, like `own` for `AstClassInherit_Own` and `LBC_CLASSMEMBER_OWN`
+    values: { string },
+}
+
+--- How a unit relates to one that an edit wrote: nearly the same, written out inside the new one, or likely the same job
+export type Relation = "Copy" | "Inside" | "Related"
+
+--- A unit that was there already, or another one from the same edit
+export type Match = {
+    relation: Relation,
+    path: string,
+    unit: Unit,
+    how: Comparison,
+    --- the Luwu branch or glue patch that has the unit when the edited branch doesn't
+    branch: string?,
+}
+
+--- A unit that an edit wrote and the units it repeats, the closest first
+export type Report = {
+    unit: Unit,
+    matches: { Match },
+}
+
+--- Some of a file. Its first line is number `line`.
+export type Part = {
+    from: number,
+    to: number,
+    text: string,
+    line: number,
+}
+
+--- How many bytes `a` and `b` start with in common
+const function common_start(a: string, b: string): number
+    local low, high = 0, math.min(#a, #b)
+    while low < high do
+        const middle = (low + high + 1) // 2
+        if string.sub(a, low + 1, middle) == string.sub(b, low + 1, middle) then
+            low = middle
+        else
+            high = middle - 1
+        end
+    end
+    return low
+end
+
+--- How many bytes `a` and `b` end with in common, not counting their first `kept` bytes
+const function common_end(a: string, b: string, kept: number): number
+    local low, high = 0, math.min(#a, #b) - kept
+    while low < high do
+        const middle = (low + high + 1) // 2
+        if string.sub(a, #a - middle + 1, #a - low) == string.sub(b, #b - middle + 1, #b - low) then
+            low = middle
+        else
+            high = middle - 1
+        end
+    end
+    return low
+end
+
+--- The byte after the last line before `at` that starts with `}`. No function is open there.
+const function closed_before(text: string, at: number): number
+    local position = at
+    while position > 1 do
+        position -= 1
+        const starts_line = position == 1 or string.byte(text, position - 1) == 10
+        if string.byte(text, position) == 125 and starts_line then
+            return (string.find(text, "\n", position, true) or position) + 1
+        end
+    end
+    return 1
+end
+
+--- The changed parts of `old` and `new`, each with the whole units it touches
+export function changed_parts(old: string, new: string, reads_parts: boolean): (Part, Part)
+    if not reads_parts then
+        const function whole(text: string): Part
+            return .{ from = 1, to = #text, text, line = 1 }
+        end
+        return whole(old), whole(new)
+    end
+
+    const same_before = common_start(old, new)
+    const from = closed_before(new, same_before + 1)
+    const same_after = common_end(old, new, same_before)
+    const closes_at = string.find(new, "\n}", math.max(1, #new - same_after), true)
+    const kept = if closes_at then #new - closes_at - 1 else 0
+    const _, newlines = string.gsub(string.sub(new, 1, from - 1), "\n", "")
+    const function cut(text: string): Part
+        const to = #text - kept
+        return .{ from, to, text = string.sub(text, from, to), line = newlines + 1 }
+    end
+    return cut(old), cut(new)
+end
+
+const function shared_pieces(a: Shape, b: Shape): number
+    local count = 0
+    for piece, _ in a.pieces when b.pieces[piece] do
+        count += 1
+    end
+    return count
+end
+
+--- How much of two units is the same, from 0 to 1
+export function sameness(a: Shape, b: Shape): number
+    const shared = shared_pieces(a, b)
+    return shared / math.max(1, a.count + b.count - shared)
+end
+
+--- How much of `part` is in `whole`, from 0 to 1
+export function share_in(part: Shape, whole: Shape): number
+    return shared_pieces(part, whole) / math.max(1, part.count)
+end
+
+--- Whether two units are the same code when the names of their locals don't count
+export function is_same_code(a: Unit, b: Unit): boolean
+    const has_same_pieces = a.kind == b.kind and a.shape.count == b.shape.count and shared_pieces(a.shape, b.shape) == a.shape.count
+    return false if not has_same_pieces
+
+    for word, _ in a.shape.words when b.shape.words[word] == nil do
+        return false
+    end
+    for word, _ in b.shape.words when a.shape.words[word] == nil do
+        return false
+    end
+    return true
+end
+
+--- An edited or renamed unit that keeps this much is still the same one
+const KEPT = 0.5
+
+--[=[
+    The units in `new` that `old` didn't have, or whose contents were replaced. A unit that was edited, renamed, or moved
+    within the file isn't one. Each unit in `old` stands for one in `new`: a second copy counts as new.
+]=]
+const function written_units(old: { Unit }, new: { Unit }): { Unit }
+    const names: { [string]: true? } = { for _, unit in new give [unit.name] = true }
+    const taken: { [Unit]: true? } = {}
+    const function take(unit: Unit, needed: number): boolean
+        local best: Unit? = nil
+        local best_sameness = needed
+        for _, before in old do
+            const can_be_same = before.name == unit.name or names[before.name] == nil
+            continue if taken[before] or before.kind ~= unit.kind or not can_be_same
+
+            const both_empty = before.shape.count == 0 and unit.shape.count == 0
+            const kept = if both_empty then 1 else sameness(before.shape, unit.shape)
+            if kept >= best_sameness then
+                best = before
+                best_sameness = kept
+            end
+        end
+        return false if best == nil
+
+        taken[best] = true
+        return true
+    end
+
+    -- the units that didn't change find themselves before a changed one can take their place
+    const changed = { for _, unit in new when not take(unit, 1) give unit }
+    return { for _, unit in changed when not take(unit, KEPT) give unit }
+end
+
+--- A name or word is rare when at most this many units use it
+const RARE_USES = 20
+--- In a small project it's rare when one unit in this many uses it
+const RARE_SHARE = 200
+
+--- A value can be in this many times more units than a name and still be rare. Several enums share their words.
+const VALUE_SPREAD = 4
+
+type Word = {
+    text: string,
+    worth: number,
+}
+
+--- Compares a unit with another one. The words' text comes from `written`.
+export function compare(written: Unit, other: Unit, index: Index): Comparison
+    const a, b = written.shape, other.shape
+    const pieces = shared_pieces(a, b)
+    const is_function = written.kind == "Function"
+    const rare_uses = math.clamp(index:size() / RARE_SHARE, 2, RARE_USES)
+    const rare_value = index:worth_when(rare_uses * VALUE_SPREAD)
+    const rare = if written.kind == "Names" then rare_value else index:worth_when(rare_uses)
+    const values: { string } = {}
+    const found: { Word } = {}
+    local shared, total_a, total_b = 0, 0, 0
+    for word, _ in b.words when not (is_function and shapes.is_value(word)) do
+        total_b += index:worth_of(word)
+    end
+    for word, text in a.words do
+        const worth = index:worth_of(word)
+        if is_function and shapes.is_value(word) then
+            if b.words[word] and text and worth >= rare_value then
+                table.insert(values, text)
+            end
+            continue
+        end
+        total_a += worth
+        continue if b.words[word] == nil
+
+        shared += worth
+        if worth >= rare and text then
+            table.insert(found, .{ text, worth })
+        end
+    end
+    table.sort(found, function(x: Word, y: Word): boolean
+        return if x.worth == y.worth then x.text < y.text else x.worth > y.worth
+    end)
+    return {
+        same = pieces / math.max(1, a.count + b.count - pieces),
+        inside = pieces / math.max(1, b.count),
+        covered = pieces / math.max(1, a.count),
+        alike = shared / math.sqrt(math.max(1, total_a * total_b)),
+        held = shared / math.max(1, total_b),
+        words = { for _, word in found give word.text },
+        values = values,
+    }
+end
+
+--- A unit's name without the class it's in
+export function bare_name(unit: Unit): string
+    return unit.name:match("([^:%.]+)$") or unit.name
+end
+
+--- The folder of a checkout that a file is in, like `Ast` or `VM`. Luwu's libraries each have one.
+export function library_of(path: string): string?
+    return path:match("/([%w_%-]+)/src/") or path:match("/([%w_%-]+)/include/")
+end
+
+const function file_stem(path: string): string
+    return path:match("([^/]+)%.%w+$") or path
+end
+
+--- Whether two units are parts of one thing: a header and its source file, or two methods of one class
+const function are_companions(unit: Unit, path: string, near: Match): boolean
+    const owner = unit.name:match("^(.+)[:%.]+[^:%.]+$")
+    const other_owner = near.unit.name:match("^(.+)[:%.]+[^:%.]+$")
+    return path == near.path
+        or file_stem(path) == file_stem(near.path)
+        or (owner ~= nil and owner == other_owner)
+end
+
+--- Whether each class of a family needs a separate version of the function, like a visitor's `visit` or an operator
+const function is_family_member(unit: Unit, other: Unit): boolean
+    const name = bare_name(unit)
+    const both_are_methods = unit.name ~= name and other.name ~= bare_name(other)
+    return name == bare_name(other) and (both_are_methods or name:startswith("operator"))
+end
+
+--[=[
+    How many functions with one name and the same code, or types with the same fields, make a pattern. A new one is
+    expected to follow it. Examples are a lint's `process` and the classes that implement one trait.
+]=]
+const PATTERN = 3
+--- A name this long that two functions share says that they do the same job
+const TELLING_NAME = 8
+
+--- The fewest pieces an exact copy in another file has. A shorter function is a getter or a call.
+const SHORTEST_COPY = 9
+
+--- Whether most of two functions is the same. Short functions have to be closer because one different name matters more.
+const function is_copied_function(unit: Unit, path: string, near: Match): boolean
+    const same = near.how.same
+    const smaller = math.min(unit.shape.count, near.unit.shape.count)
+    const crosses_libraries = library_of(path) ~= library_of(near.path)
+    const is_exact = path ~= near.path and is_same_code(unit, near.unit)
+    return match smaller
+        when is_exact and smaller >= SHORTEST_COPY and not is_family_member(unit, near.unit) then true
+        when is_family_member(unit, near.unit) and smaller < 45 then false
+        when smaller < 16 then false
+        when smaller < 30 then same >= 0.9
+        when smaller < 40 and not crosses_libraries then same >= 0.8
+        else same >= 0.7
+end
+
+--- Whether two functions in different files use so many of the same rare words that they likely do the same job
+const function does_same_job(unit: Unit, near: Match): boolean
+    const how = near.how
+    const name = bare_name(unit)
+    const shares_name =
+        #name >= TELLING_NAME
+        and name == bare_name(near.unit)
+        and not is_family_member(unit, near.unit)
+    const constants = { for _, word in how.words when word:find("^%u[%w_]*_%w+$") give word }
+    return (how.alike >= 0.35 and shares_name)
+        or (how.held >= 0.7 and #constants >= 2 and near.unit.shape.count >= 16)
+        or (how.alike >= 0.35 and #how.values >= 4)
+        or (how.alike >= 0.8 and #how.words >= 2)
+        or (how.alike >= 0.5 and #how.words >= 3)
+        or (how.alike >= 0.4 and #how.words >= 5)
+end
+
+const function function_relation(unit: Unit, path: string, near: Match): Relation?
+    return "Copy" if is_copied_function(unit, path, near)
+
+    const how, other = near.how, near.unit
+    const is_family = is_family_member(unit, other)
+    const is_written_out =
+        how.inside >= (if other.shape.count >= 30 then 0.9 else 0.95)
+        and other.shape.count >= 20
+        and unit.shape.count <= other.shape.count * 12
+        and not is_family
+    return "Inside" if is_written_out
+
+    const are_related = are_companions(unit, path, near)
+    const smaller = math.min(unit.shape.count, other.shape.count)
+    const is_near_copy = how.same >= 0.6 and smaller >= (if are_related then 30 else 16) and not is_family
+    -- a method that a trait or base class asks for uses the same names in every type
+    const is_expected = is_family and smaller < 45
+    return "Related" if is_near_copy or (not are_related and not is_expected and does_same_job(unit, near))
+    return nil
+end
+
+const function record_relation(unit: Unit, near: Match): Relation?
+    const how = near.how
+    const smaller = math.min(unit.shape.count, near.unit.shape.count)
+    const is_copy = (how.same >= 0.7 and smaller >= 4) or (how.same == 1 and smaller >= 3)
+    return "Copy" if is_copy and #how.words >= 2
+
+    const is_related = how.same >= 0.5 or how.alike >= 0.6
+    return if is_related and smaller >= 3 and #how.words >= 3 then "Related" else nil
+end
+
+const function names_relation(unit: Unit, near: Match): Relation?
+    const how = near.how
+    const smaller = math.min(unit.shape.count, near.unit.shape.count)
+    return "Copy" if how.same >= 0.75 and smaller >= 4
+
+    const holds_the_other = math.max(how.inside, how.covered) >= 0.7
+    return if holds_the_other and smaller >= 3 and #how.words >= 3 then "Related" else nil
+end
+
+--- What `near` is to the unit written in the file at `path`, or nil when they have little in common
+const function relation_of(unit: Unit, path: string, near: Match): Relation?
+    return function_relation(unit, path, near) if unit.kind == "Function"
+    return record_relation(unit, near) if unit.kind == "Record"
+    return names_relation(unit, near)
+end
+
+const RELATION_RANKS: { [Relation]: number } = {
+    Copy = 0,
+    Inside = 10,
+    Related = 20,
+}
+
+--- Orders the matches: copies first, then those in Common, then those in another library
+const function rank(path: string, near: Match): number
+    const by_relation = RELATION_RANKS[near.relation]
+    const library = library_of(near.path)
+    return by_relation + (if library == "Common" then 0 elseif library ~= library_of(path) then 1 else 2)
+end
+
+--- The matches of `unit` that mean something, the most important first
+const function judged(unit: Unit, path: string, compared: { Match }): { Match }
+    const function is_sibling(near: Match): boolean
+        return near.how.same >= 0.7 and (unit.kind == "Record" or bare_name(near.unit) == bare_name(unit))
+    end
+    const siblings = { for _, near in compared when is_sibling(near) give near }
+    const follows_pattern = #siblings >= PATTERN
+    const found: { Match } = {
+        for _, near in compared
+        when not (follows_pattern and is_sibling(near))
+        when const relation = relation_of(unit, path, near)
+        give .{ relation, path = near.path, unit = near.unit, how = near.how }
+    }
+    table.sort(found, function(a: Match, b: Match): boolean
+        const rank_a, rank_b = rank(path, a), rank(path, b)
+        return if rank_a == rank_b then a.how.same + a.how.alike > b.how.same + b.how.alike else rank_a < rank_b
+    end)
+    return found
+end
+
+--- A hole that leaves nothing out
+const NOWHERE: unit_index.Hole = {
+    path = "",
+    from = 0,
+    to = 0,
+}
+
+--- `elsewhere` with the units in the changed part of the edited file that are the same code as `unit`. `unit` itself isn't one.
+export function same_code(elsewhere: { unit_index.Indexed }, unit: Unit, around: Around): { unit_index.Indexed }
+    const found = table.clone(elsewhere)
+    for _, list in { around.kept, around.written } do
+        for _, other in list when other ~= unit and is_same_code(unit, other) do
+            table.insert(found, {
+                path = around.hole.path,
+                unit = other,
+                alike = 1,
+            })
+        end
+    end
+    return found
+end
+
+--- Whether `matches` has the same code under the same name already, from another checkout of the file
+const function has_version(matches: { Match }, other: unit_index.Indexed): boolean
+    for _, near in matches when near.unit.name == other.unit.name and is_same_code(near.unit, other.unit) do
+        return true if file_stem(near.path) == file_stem(other.path)
+    end
+    return false
+end
+
+--- Compares `unit` with the whole project. What the change keeps in the edited file counts too when that file is searched.
+const function compared_with(unit: Unit, around: Around, project: Project, index: Index): { Match }
+    const matches: { Match } = {}
+    const function add(path: string, other: Unit)
+        const near: Match = .{ relation = "Related", path, unit = other, how = compare(unit, other, index) }
+        table.insert(matches, near)
+    end
+    const hole = if project.includes_edited then around.hole else NOWHERE
+    for _, found in index:candidates(unit, hole) do
+        add(found.path, found.unit)
+    end
+    for
+        _, other in around.kept
+        when project.includes_edited and other.kind == unit.kind
+        -- a function declared inside another isn't a copy of part of it
+        when other.to < unit.from or other.from > unit.to
+    do
+        add(around.hole.path, other)
+    end
+
+    const branch = project.branch or return matches
+    for _, other in same_code(unit_index.same_code(branch(), unit, around.hole), unit, around) when not has_version(matches, other) do
+        add(other.path, other.unit)
+    end
+    return matches
+end
+
+--- The most matches of one unit whose origin is looked up. Each lookup can ask git.
+const MAX_ORIGINS = 6
+
+--- The matches that were there before the work being checked, each with the place to find it
+const function older(unit: Unit, matches: { Match }, around: Around, project: Project): { Match }
+    const seen: { [string]: true? } = {}
+    const found: { Match } = {}
+    for index, near in matches do
+        break if index > MAX_ORIGINS
+
+        const from = project.origin(near, around, unit) or continue
+        -- two versions of a unit in `integration` can be the same one on this branch
+        const place = `{from.path}:{from.unit.line}`
+        if not seen[place] then
+            seen[place] = true
+            table.insert(found, from)
+        end
+    end
+    return found
+end
+
+--- Whether a side of the merge has the unit already. An edited one still counts.
+const function is_merged(unit: Unit, sides: { Unit }): boolean
+    for _, side in sides when side.kind == unit.kind and side.name == unit.name do
+        return true if sameness(side.shape, unit.shape) >= KEPT
+    end
+    return false
+end
+
+--- What the units that the change writes repeat. Pass `only` to check the unit on that line even if it isn't new.
+export function reports(change: Change, project: Project, only: number?): { Report }
+    const before, after = changed_parts(change.old, change.new, project.reads_parts)
+    const new = project.find(after.text, after.line)
+    const added = if only then
+        { for _, unit in new when unit.line == only give unit }
+    else
+        written_units(project.find(before.text, before.line), new)
+    return {} if #added == 0
+
+    -- a file with conflict markers in it can't show which units it had before the merge
+    const sides = if project.merged then project.merged() else {}
+    const written = { for _, unit in added when not is_merged(unit, sides) give unit }
+    return {} if #written == 0
+
+    -- a command has already written the file, and an edit that's being checked hasn't
+    const present = if project.read(change.path) == change.new then after else before
+    const hole: unit_index.Hole = {
+        path = change.path,
+        from = present.from,
+        to = present.to,
+    }
+    const is_written: { [Unit]: true? } = { for _, unit in written give [unit] = true }
+    const around: Around = {
+        hole = hole,
+        kept = { for _, unit in new when not is_written[unit] give unit },
+        written = written,
+    }
+    const index = project.open()
+    const found: { Report } = {
+        for _, unit in written
+        when unit.shape.count > 0 do
+            const matches = judged(unit, change.path, compared_with(unit, around, project, index))
+            give .{ unit, matches = older(unit, matches, around, project) }
+    }
+    return {
+        for _, report in found
+        when #report.matches > 0
+        give report
+    }
+end

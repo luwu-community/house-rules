@@ -1,0 +1,253 @@
+--!optimize 2
+-- allow-file(number-list): positions in a file, read once
+--!native
+--[=[
+    What a function or a type is made of, in a form that two of them can be compared by. Names a function declares count
+    as one placeholder: renaming a local changes nothing.
+]=]
+-- allow-file(ascii): code tokens, not prose
+
+--- What a unit of code is: a function, a type with fields, or a set of names such as an enum
+export type Kind = "Function" | "Record" | "Names"
+
+--- What a unit is made of
+export type Shape = {
+    --- each piece of the unit as a hash: a run of tokens, a field with its type, or a name
+    pieces: { [number]: true? },
+    --- how many different pieces there are
+    count: number,
+    --- the names and words that the unit uses and doesn't declare, by hash
+    words: { [number]: string? },
+}
+
+--- A field of a class and the line it's declared on
+export type Field = {
+    name: string,
+    line: number,
+}
+
+--- A function or a type with its place in a file
+export type Unit = {
+    kind: Kind,
+    --- its name with the class it's in, like `Parser::parseBlock`
+    name: string,
+    line: number,
+    last_line: number,
+    --- the first and last byte
+    from: number,
+    to: number,
+    shape: Shape,
+    --- a class's fields in order, when it was read from its file
+    fields: { Field }?,
+}
+
+--- Some code split into tokens. The lists have one item per token.
+export type Tokens = {
+    text: { string },
+    --- the byte each token starts at
+    at: { number },
+    line: { number },
+}
+
+--- How a function's tokens are read
+export type Reading = {
+    --- the names it declares
+    locals: { [string]: true? },
+    keywords: { [string]: true? },
+    --- whether `Kind::Name` counts as a plain name. Most Rust functions over an enum name every variant.
+    skips_variants: boolean?,
+}
+
+--- How many tokens make one piece of a function
+const RUN = 5
+--- The shortest word in a string that counts
+const SHORTEST_WORD = 3
+
+--- The hashes of the tokens seen so far
+const hashes: { [string]: number? } = {}
+
+--- A 32-bit hash of `text` that's the same in every process
+export function hash_of(text: string): number
+    const known = hashes[text]
+    return known if known
+
+    local hash = 2166136261
+    for index = 1, #text do
+        const mixed = bit32.bxor(hash, string.byte(text, index))
+        -- multiplies by 16777619 without leaving the integers a double holds exactly
+        const low = bit32.band(mixed, 0xffff) * 16777619
+        const high = bit32.band(bit32.rshift(mixed, 16) * 16777619, 0xffff) * 65536
+        hash = (low + high) % 4294967296
+    end
+    hash = bit32.bxor(hash, bit32.rshift(hash, 15))
+    hashes[text] = hash
+    return hash
+end
+
+--- The key of a name or word. It's even.
+export function word_key(spelled: string): number
+    return bit32.band(hash_of(spelled), 0xfffffffe)
+end
+
+--- The key of a value in an enum or of a constant's last part. It's odd, unlike the key of a name.
+const function value_key(spelled: string): number
+    return bit32.bor(hash_of(spelled), 1)
+end
+
+--- Whether `key` is the key of a value
+export function is_value(key: number): boolean
+    return key % 2 == 1
+end
+
+--- A set of the words in `text`. Put a space between two words.
+export function word_set(text: string): { [string]: true? }
+    return {
+        for word in string.gmatch(text, "%S+")
+        give [word] = true
+    }
+end
+
+--- Adds each word of the string literal `token`
+const function add_string_words(words: { [number]: string? }, token: string)
+    for word in string.gmatch(token, "%a[%a_]+") when #word >= SHORTEST_WORD do
+        const spelled = `"{word}"`
+        words[word_key(spelled)] = spelled
+    end
+end
+
+--[=[
+    Adds what a constant or a one-word string stands for. `LBC_CLASSMEMBER_OWN`, `AstClassInherit_Own`, `Placement::Own`,
+    and `"own"` all add the word `'own'`. Functions that convert between them share it.
+]=]
+const function add_value_word(words: { [number]: string? }, token: string, before: string?)
+    const first = string.byte(token, 1)
+    const is_capital = first >= 65 and first <= 90
+    const value =
+        if first is 34 | 39 | 96 then
+            token:match("^.(%l%l%l+).$")
+        elseif is_capital then
+            token:match("_([^_]+)$") or (if before == "::" then token else nil)
+        else
+            nil
+    return if value == nil or #value < SHORTEST_WORD
+
+    const spelled = `'{string.casefold(value)}'`
+    words[value_key(spelled)] = spelled
+end
+
+--- Whether a token that starts with the byte `first` is a name or a keyword
+export function starts_name(first: number): boolean
+    return (first >= 97 and first <= 122) or (first >= 65 and first <= 90) or first == 95
+end
+
+--- The shape of a function with the tokens `body`. Words in `signature` count too, but its order doesn't.
+export function of_function(signature: { string }, body: { string }, reading: Reading): Shape
+    const words: { [number]: string? } = {}
+    const pieces: { [number]: true? } = {}
+    const locals = reading.locals
+    const keywords = reading.keywords
+    for
+        _, token in signature
+        when starts_name(string.byte(token, 1))
+        when not keywords[token]
+        when not locals[token]
+    do
+        words[word_key(token)] = token
+    end
+
+    local count = 0
+    local h1, h2, h3, h4 = 0, 0, 0, 0
+    for index, token in body do
+        const first = string.byte(token, 1)
+        const before = body[index - 1]
+        if not (reading.skips_variants and before == "::") then
+            add_value_word(words, token, before)
+        end
+        local hash = 0
+        if starts_name(first) then
+            -- a member can have the same name as a local
+            const is_member = before is "." | "->"
+            if locals[token] and not is_member then
+                hash = 1
+            else
+                hash = hash_of(token)
+                if not keywords[token] then
+                    words[word_key(token)] = token
+                end
+            end
+        else
+            hash = hash_of(token)
+            if first is 34 | 39 | 96 then
+                add_string_words(words, token)
+            end
+        end
+
+        if index >= RUN then
+            const piece = bit32.bxor(
+                bit32.lrotate(h1, 5),
+                bit32.lrotate(h2, 11) * 3 % 4294967296,
+                bit32.lrotate(h3, 17) * 5 % 4294967296,
+                bit32.lrotate(h4, 23) * 7 % 4294967296,
+                hash
+            )
+            if not pieces[piece] then
+                pieces[piece] = true
+                count += 1
+            end
+        end
+        h1, h2, h3, h4 = h2, h3, h4, hash
+    end
+    return .{ pieces, count, words }
+end
+
+--- The shape of a type whose fields are named in `names`, each with the type at the same place in `types`
+export function of_record(names: { string }, types: { string }): Shape
+    const words: { [number]: string? } = {}
+    const pieces: { [number]: true? } = {}
+    local count = 0
+    for index, name in names do
+        const spelled = `.{name}`
+        words[word_key(spelled)] = spelled
+        const piece = hash_of(`{name}: {types[index]}`)
+        if not pieces[piece] then
+            pieces[piece] = true
+            count += 1
+        end
+    end
+    return .{ pieces, count, words }
+end
+
+--- How much of the start of each name is the same, up to the last `_`
+const function common_prefix(names: { string }): number
+    local size = #names[1]
+    for _, name in names do
+        size = math.min(size, #name)
+        while string.sub(name, 1, size) ~= string.sub(names[1], 1, size) do
+            size -= 1
+        end
+    end
+    while size > 0 and string.byte(names[1], size) ~= 95 do
+        size -= 1
+    end
+    return size
+end
+
+--- The shape of an enum or a group of constants. `AstClassInherit_Own` and `LBC_CLASSMEMBER_OWN` both count as `own`.
+export function of_names(names: { string }): Shape
+    const words: { [number]: string? } = {}
+    const pieces: { [number]: true? } = {}
+    local count = 0
+    const from = common_prefix(names) + 1
+    for _, name in names do
+        const bare = string.casefold(string.sub(name, from))
+            :replace("_", "")
+        const spelled = `'{bare}'`
+        const hash = hash_of(spelled)
+        if not pieces[hash] then
+            pieces[hash] = true
+            words[value_key(spelled)] = spelled
+            count += 1
+        end
+    end
+    return .{ pieces, count, words }
+end

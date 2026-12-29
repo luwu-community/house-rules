@@ -1,0 +1,65 @@
+--!strict
+--[=[
+    Checks text an agent wrote against the prose rules. Each problem is written as an instruction the agent can act on:
+    it rewrites the text and runs the check again until nothing is left.
+
+    Each check is a pattern or a short function. They catch the common shapes of each banned construction and miss
+    passes still has to read well.
+]=]
+const config = require("@checks/shared/config")
+const rules = require("./rules")
+const rule = require("./rule")
+
+--- What a text is: a fix, a bug, an error message, or anything else
+export type Kind = rule.Kind
+
+--- What's wrong with the prose `text` in `field`, one instruction each
+export function problems(field: string, text: string, kind: Kind): { string }
+    return {
+        for _, each in rules.RULES
+        for _, problem in each:problems(field, text, kind)
+        give problem
+    }
+end
+
+--- What's wrong when `text` has to be one paragraph, like a message in a chat channel
+export function paragraph_problems(field: string, text: string): { string }
+    const is_one_paragraph = not text:find("\n", 1, true) and not text:match("^%s*[%-%*#]")
+    return {} if is_one_paragraph
+    return { `{field}: [one-paragraph] write one paragraph of prose with no list or heading` }
+end
+
+const function on_one_line(paragraph: string): string
+    const trimmed = paragraph:trim()
+    return trimmed:replace("\n", " ")
+end
+
+--- The texts to check separately in `paragraph`: every cell of a Markdown table, or the paragraph on one line
+const function passages(paragraph: string): { string }
+    const line = on_one_line(paragraph)
+    const is_table = line:startswith("|") and paragraph:find("\n%s*|[%s:|%-]+\n") ~= nil
+    return { line } if not is_table
+
+    const cells = paragraph:replace("\n", "|")
+    return {
+        for _, cell in cells:split("|")
+        -- the line under a table's header has only dashes and colons
+        when not cell:match("^[%s:%-]*$")
+        give cell:trim()
+    }
+end
+
+--- What's wrong with a text of several paragraphs, such as a report. Fenced code blocks are skipped.
+export function document_problems(field: string, text: string, kind: Kind): { string }
+    const unfenced = text:gsub("```.-```", "")
+    return {
+        for index, paragraph in unfenced:split("\n\n")
+        when paragraph:trim() ~= ""
+        for _, passage in passages(paragraph)
+        for _, problem in problems(`{field} paragraph {index}`, passage, kind)
+        give problem
+    }
+end
+
+--- The goal behind the patterns. Every refusal repeats it to the writer.
+export REMINDER = `Reword for a reader who wasn't there: introduce the thing, define nouns before using them, leave no word pointing at nothing. A clause after a comma is fine when it's clear: reword an unclear one, and don't cut it off with a full stop ({config.ROOT}/READERS.md).`

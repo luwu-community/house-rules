@@ -1,0 +1,249 @@
+--[=[
+    Tests for the rules about code the project already has. The fixtures are copies agents really made in Luwu, each from
+    the file it was in.
+]=]
+const fs = require("@std/fs")
+const config = require("@checks/shared/config")
+const copy_lint = require("@checks/copies/copy_lint")
+const copies = require("@checks/copies/copies")
+const cpp_units = require("@checks/copies/cpp_units")
+const languages = require("@checks/copies/languages")
+const projects = require("@checks/copies/projects")
+const unit_index = require("@checks/copies/unit_index")
+
+const LUWU = config.LUWU
+
+--- A project's files by path
+type Files = { [string]: string? }
+
+const function fixture(name: string): string
+    return fs.readfile(`tests/fixtures/copies/{name}`)
+end
+
+const function project_of(files: Files, find: (string, number?) -> { copies.Unit }, reads_parts: boolean): copies.Project
+    return {
+        find = find,
+        reads_parts = reads_parts,
+        read = function(path: string): string?
+            return files[path]
+        end,
+        includes_edited = true,
+        origin = function(near: copies.Match): copies.Match?
+            return near
+        end,
+        open = function(): unit_index.Index
+            return unit_index.Index({
+                for path, content in files when content
+                give .{ path, stamp = "", data = unit_index.pack(find(content)) }
+            })
+        end,
+    }
+end
+
+--- The rule each unit breaks when the file at `path` in `files` becomes `new`
+const function breaks(files: Files, path: string, new: string): { [string]: string? }
+    const language = languages.of(path) or error(`{path} isn't compared`)
+    const project = project_of(files, languages.READERS[language], language == "Cpp")
+    const change = .{ path, old = files[path] or "", new }
+    return {
+        for _, found in copy_lint.repeats(change, project)
+        give [found.unit.name] = `{found.rule} {found:text()}`
+    }
+end
+
+--- Asserts that `name` breaks `rule` and that the message names each of `mentions`
+const function expect(found: { [string]: string? }, name: string, rule: copy_lint.Rule, ...: string)
+    const text = found[name] or error(`{name} passed instead of breaking {rule}`)
+    assert(text:startswith(rule), `{name} didn't break {rule}: {text}`)
+    for _, mention in { ... } do
+        assert(text:contains(mention), `the message about {name} doesn't name {mention}: {text}`)
+    end
+end
+
+const PARSER = `{LUWU}/Ast/src/Parser.cpp`
+const LINTER = `{LUWU}/Analysis/src/Linter.cpp`
+const COMPILER = `{LUWU}/Compiler/src/Compiler.cpp`
+const HOVER = `{config.LUWU_LSP}/src/operations/Hover.cpp`
+--- Enough other functions that a name in three of them is rare, like in the real checkout
+const OTHER_FUNCTIONS = table.concat({
+    for number = 1, 1000
+    give `static int other{number}(int a)\n\{\n    return first{number}(a) + second{number}(a);\n\}\n`
+})
+const FILES: Files = {
+    [`{LUWU}/VM/src/lother.cpp`] = OTHER_FUNCTIONS,
+    [PARSER] = fixture("Parser.cpp"),
+    [`{LUWU}/Ast/include/Luau/Ast.h`] = fixture("Ast.h"),
+    [`{LUWU}/VM/src/lapi.cpp`] = fixture("lapi.cpp"),
+    [`{LUWU}/VM/include/lua.h`] = fixture("lua.h"),
+}
+
+-- the printer that Linter.cpp copied from Parser.cpp under another name
+const TO_STRING = fixture("LinterToString.cpp")
+expect(breaks(FILES, LINTER, TO_STRING), "toString", "copied-code", `{PARSER}:`, "classInheritPatternText", "Common/include/Luau")
+
+-- the other normalizers and printers of a placement are different code for the same job
+expect(breaks(FILES, LINTER, fixture("LinterCheck.cpp")), "check", "similar-code", "classInheritBits")
+expect(breaks(FILES, COMPILER, fixture("Compiler.cpp")), "placementFlags", "similar-code", "nativememberflags")
+expect(breaks(FILES, HOVER, fixture("Hover.cpp")), "placementPrefix", "similar-code", "classInheritPatternText")
+const WORDS: Files = {
+    [`{LUWU}/VM/src/lother.cpp`] = OTHER_FUNCTIONS,
+    [`{LUWU}/Common/include/Luau/ClassMemberWords.h`] = fixture("ClassMemberWords.h"),
+}
+const PUSH = fixture("lclasslib.cpp")
+expect(breaks(WORDS, `{LUWU}/VM/src/lclasslib.cpp`, PUSH), "pushplacement", "similar-code", "parseClassMemberPlacement")
+
+-- a third set of the same bits
+const BYTECODE = `{LUWU}/Common/include/Luau/Bytecode.h`
+expect(breaks(FILES, BYTECODE, fixture("Bytecode.h")), "LBC_CLASSMEMBER_*", "similar-code", "LUA_CLASSMEMBER_*")
+
+-- a copy of code in Common is told that Common has it
+const COPIED_WORDS = fixture("ClassMemberWords.h"):replace("parseClassMemberPlacement", "placementNamed")
+expect(breaks(WORDS, COMPILER, COPIED_WORDS), "placementNamed", "copied-code", "Common already has it")
+
+--- `Parser.cpp` with `old` replaced
+const function edited(old: string, new: string): string
+    const content = FILES[PARSER] or ""
+    assert(content:contains(old), `the fixture has no {old}`)
+    return content:replace(old, new)
+end
+
+--- Asserts that nothing in `new` repeats other code
+const function expect_none(files: Files, path: string, new: string, why: string)
+    for name, text in breaks(files, path, new) do
+        error(`{why}: {name}: {text or ""}`)
+    end
+end
+
+expect_none(FILES, PARSER, edited("return bits;", "return bits & 31;"), "an edited function was called a copy")
+expect_none(FILES, PARSER, edited("classInheritPatternText", "patternText"), "a renamed function was called a copy")
+expect_none(FILES, PARSER, `#include <string>\n\n{FILES[PARSER]}`, "a function that moved down was called a copy")
+
+-- the linter's copy is there already: an edit beside it adds nothing
+const WITH_COPY: Files = table.clone(FILES)
+WITH_COPY[LINTER] = TO_STRING
+expect_none(WITH_COPY, LINTER, `{TO_STRING}\nstatic int count(int a)\n\{\n    return a + 1;\n\}\n`, "an old copy was reported")
+expect_none(WITH_COPY, PARSER, edited("return bits;", "return bits & 31;"), "an edit near a copy was refused")
+
+-- conflict markers hide a file's functions. The two sides of the merge show which ones are old.
+do
+    const project = project_of(FILES, languages.READERS.Cpp, true)
+    const change = {
+        path = LINTER,
+        old = "",
+        new = TO_STRING,
+    }
+    assert(#copy_lint.repeats(change, project) > 0, "a copy passed without a merge")
+
+    project.merged = function(): { copies.Unit }
+        return project.find(TO_STRING)
+    end
+    assert(#copy_lint.repeats(change, project) == 0, "a function that a merge brought in was called a copy")
+end
+
+-- an empty function in front of a copy doesn't make the copy look new
+const EMPTY = "void Visitor::visit(int a)\n\{\n\}\n"
+const VISIT = TO_STRING:replace("toString", "Visitor::visit")
+const VISITORS: Files = table.clone(FILES)
+VISITORS[LINTER] = EMPTY .. VISIT
+expect_none(VISITORS, LINTER, `int b;\n{EMPTY}{VISIT}int c;\n`, "an unchanged function was called new")
+
+-- a function that a command has already taken out of the old file isn't there to copy
+expect_none({ [PARSER] = "" }, LINTER, TO_STRING, "a moved function was called a copy")
+
+-- one that's still in the old file may be about to go: the edit isn't refused
+const MOVING = breaks(FILES, LINTER, FILES[PARSER] or "")
+expect(MOVING, "classInheritPatternText", "copied-code", "If you're moving it, delete that one")
+
+-- a second copy in the file the first one is in
+expect(breaks(FILES, PARSER, `{FILES[PARSER]}\n{TO_STRING}`), "toString", "copied-code", "classInheritPatternText")
+
+-- a comment with a reason accepts a copy, and one without doesn't
+const ACCEPTED = "// allow(copied-code): the linter is built without the parser\n"
+expect_none(FILES, LINTER, `{ACCEPTED}// what the pattern says\n{TO_STRING}`, "an accepted copy was refused")
+expect(breaks(FILES, LINTER, `// allow(copied-code):\n{TO_STRING}`), "toString", "copied-code")
+expect(breaks(FILES, LINTER, `// allow(similar-code): it prints\n{TO_STRING}`), "toString", "copied-code")
+expect_none(FILES, HOVER, `// allow(similar-code): a hover has no brackets\n{fixture("Hover.cpp")}`, "an accepted printer was reported")
+
+-- types
+const RANGE = "struct TryRange\n{\n    uint32_t startpc;\n    uint32_t endpc;\n    uint32_t handlerpc;\n    uint8_t flags;\n};\n"
+const RANGES: Files = { [`{LUWU}/VM/src/lobject.h`] = RANGE }
+expect(breaks(RANGES, `{LUWU}/Bytecode/include/Luau/BytecodeBuilder.h`, RANGE:replace("TryRange", "Guarded")), "Guarded", "copied-code", "TryRange")
+const STATUS = "enum class Status\n{\n    Absent,\n    Ambiguous,\n    PresentJson,\n    PresentLuau,\n};\n"
+const STATUSES: Files = { [`{LUWU}/Require/include/Luau/Navigator.h`] = STATUS }
+const C_STATUS = "typedef enum lua_Status\n{\n    LUA_CONFIG_ABSENT,\n    LUA_CONFIG_AMBIGUOUS,\n    LUA_CONFIG_PRESENT_JSON,\n    LUA_CONFIG_PRESENT_LUAU,\n} lua_Status;\n"
+expect(breaks(STATUSES, `{LUWU}/Require/include/Luau/Require.h`, C_STATUS), "lua_Status", "copied-code", "Status")
+
+-- Luwu code is held to the same rules
+const TOOL = `{LUWU}/tools/astgen/tool.luwu`
+const OTHER = `{LUWU}/tools/c_api/other.luwu`
+const TOOLS: Files = { [TOOL] = fixture("tool.luwu") }
+const RENAMED = fixture("tool.luwu")
+    :replace("biggest_first", "sorted_entries")
+    :replace("entries", "listed")
+    :replace("Report", "Summary")
+    :replace("Entry", "Listed")
+const luwu_copies = breaks(TOOLS, OTHER, RENAMED)
+expect(luwu_copies, "sorted_listed", "copied-code", "biggest_first", "a module both files can require")
+expect(luwu_copies, "Summary", "copied-code", "Report")
+expect(luwu_copies, "Listed", "copied-code", "Entry")
+expect_none(TOOLS, TOOL, `{fixture("tool.luwu")}\nprint("done")\n`, "an edit beside a Luwu function was refused")
+const LUWU_ACCEPTED = RENAMED
+    :replace("const function", "-- allow(copied-code): runs before the tools are built\nconst function")
+assert(breaks(TOOLS, OTHER, LUWU_ACCEPTED)["sorted_listed"] == nil, "an accepted Luwu copy was refused")
+const BLOCK_DOCS = RENAMED
+    :replace("--- The listed", "-- allow(copied-code): runs before the tools are built\n--[=[\n    Sorted\n]=]\n--- The listed")
+assert(breaks(TOOLS, OTHER, BLOCK_DOCS)["sorted_listed"] == nil, "a doc comment hid the accepting comment")
+
+-- which files are compared
+for _, path in { PARSER, HOVER, TOOL, `{config.LUWU_WORKTREES}/traits/VM/src/lapi.cpp`, `{LUWU}/pipeline.ignore.d/git.luwu` } do
+    assert(projects.is_compared(path), `{path} isn't compared`)
+end
+for _, path in {
+    `{LUWU}/tests/Parser.test.cpp`,
+    `{LUWU}/tests/conformance/classes.luwu`,
+    `{LUWU}/extern/doctest.h`,
+    `{LUWU}/AstLib/src/AstNodes.gen.cpp`,
+    `{LUWU}/bench/tests/sha.luau`,
+    `{LUWU}/README.md`,
+    `{config.LUWU_LSP}/luwu/Ast/src/Parser.cpp`,
+    "/tmp/a.cpp",
+    "/tmp/a.luwu",
+} do
+    assert(not projects.is_compared(path), `{path} is compared`)
+end
+
+-- a cached index notices a changed, an added, and a removed file
+const SCRATCH = fs.dir.ensure(`/tmp/copy-tests-{math.random(1, 1e9)}`)
+const CACHE_NAME = SCRATCH.path
+--- The names of the functions in `files`, read through one cache
+const function opened(files: Files): { [string]: true? }
+    const listed = {
+        for name, content in files
+        when content do
+            const path = SCRATCH:join(name)
+            fs.writefile(path, content)
+            give .{ path, stamp = tostring(#content) .. " 1.0 1.0" }
+    }
+    const records = unit_index.open(CACHE_NAME, listed, cpp_units.find)
+    return {
+        for _, each in unit_index.Index(records):units()
+        give [each.unit.name] = true
+    }
+end
+const FIRST = "int first(int a)\n{\n    return a + 1;\n}\n"
+const SECOND = FIRST:replace("first", "second")
+assert(opened({ ["a.cpp"] = FIRST })["first"], "a new cache has no units")
+const changed = opened({ ["a.cpp"] = SECOND, ["b.cpp"] = FIRST:replace("first", "third") })
+assert(changed["second"] and changed["third"] and not changed["first"], "the cache missed a change")
+const removed = opened({ ["b.cpp"] = FIRST:replace("first", "third") })
+assert(removed["third"] and not removed["second"], "the cache kept a removed file")
+fs.removetree(SCRATCH.path)
+fs.removefile(unit_index.cache_file(CACHE_NAME))
+--- A function whose local is called `name`. It also reads a member called `bits`.
+const function with_local(name: string): copies.Unit
+    return cpp_units.find(`int f(Mask* mask)\n\{\n    int {name} = mask->bits + 1;\n    use({name}, 1, 2);\n    return {name} * mask->bits;\n\}\n`)[1]
+end
+assert(copies.is_same_code(with_local("bits"), with_local("count")), "a member with the name of a local counted as the local")
+assert(not copies.is_same_code(with_local("bits"), cpp_units.find("int f(Mask* mask)\n{\n    return use(mask->bits, 1, 2);\n}\n")[1]))
+
+return nil

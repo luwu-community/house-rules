@@ -1,0 +1,141 @@
+--[=[
+    Finds the functions and types that likely do a job. It takes names the code could have, or words for what it works on. The names can be in any style:
+    `placementName`, `placement_name`, and `luaR_placementname` all have the words of `placement name`.
+]=]
+-- allow-file(ascii): names in code, not prose
+const fs = require("@std/fs")
+const shapes = require("./code_shapes")
+const unit_index = require("./unit_index")
+
+type Place = unit_index.Place
+
+--- Something that likely does the job
+export type Hit = {
+    place: Place,
+    score: number,
+}
+
+--- A word this short has to be a whole word of a name
+const SHORT = 3
+--- What a word is worth when only the code uses it, next to one in the name
+const IN_CODE = 0.35
+--- What a word in the name of the class around a function is worth
+const IN_CLASS = 0.5
+--- Added for each word of a name that's asked for exactly, after the first. Many functions are called `check`.
+const EXACT = 5
+
+--- Endings that don't change what a word is about, the longest first
+const ENDINGS = { "ization", "izing", "ized", "izer", "ing", "ize", "ed", "er", "es", "e", "s" }
+
+--- The words of a name in any style, in lower case
+export function words_of(name: string): { string }
+    const spaced = name
+        :gsub("(%l)(%u)", "%1 %2")
+        :gsub("(%u)(%u%l)", "%1 %2")
+    return {
+        for word in spaced:gmatch("[%a%d]+")
+        give word:casefold()
+    }
+end
+
+--- `word` without an ending, when what's left can still be recognized
+const function stem_of(word: string): string
+    for _, ending in ENDINGS when word:endswith(ending) and #word - #ending > SHORT do
+        -- allow(byte-cut): the cut is where a matched ending starts
+        return word:sub(1, #word - #ending)
+    end
+    return word
+end
+
+--- Whether `name` has the word that `stem` starts. The names of VM functions are joined words. A long stem can be anywhere in one.
+const function has_word(name: string, stem: string): boolean
+    if #stem > SHORT then
+        const joined = name:replace("_", "")
+        return string.casefold(joined):contains(stem)
+    end
+
+    for _, word in words_of(name) when word == stem do
+        return true
+    end
+    return false
+end
+
+--- Splits a name into the class around it, or "", and the rest
+const function split_name(name: string): (string, string)
+    const owner, own = name:match("^(.+)[:%.]([^:%.]+)$")
+    return if owner and own then owner else "", own or name
+end
+
+--- How much one word says about each place. A word in few names is worth more.
+const function word_scores(stem: string, places: { Place }, index: unit_index.Index): { number }
+    const vocabulary: { [number]: true? } = { [shapes.word_key(`"{stem}"`)] = true }
+    const in_name: { number } = {}
+    local count = 0
+    for number, place in places do
+        const owner, name = split_name(place.name)
+        const share = if has_word(name, stem) then 1 elseif has_word(owner, stem) then IN_CLASS else 0
+        in_name[number] = share
+        if share == 1 then
+            count += 1
+            vocabulary[shapes.word_key(name)] = true
+        end
+    end
+    const worth = math.log((#places + 1) / (count + 1))
+    const uses = index:users(vocabulary)
+    return {
+        for number, share in in_name
+        give worth * math.max(share, if uses[number] then IN_CODE else 0)
+    }
+end
+
+--- The places in `index` that likely do what `asked` names, the likeliest first
+export function search(index: unit_index.Index, asked: { string }): { Hit }
+    const places = index:places()
+    const scores = table.create(#places, 0)
+    const stems: { [string]: true? } = {
+        for _, name in asked
+        for _, word in words_of(name)
+        give [stem_of(word)] = true
+    }
+    for stem, _ in stems do
+        for number, score in word_scores(stem, places, index) do
+            scores[number] += score
+        end
+    end
+
+    const wanted: { [string]: true? } = { for _, name in asked give [name:casefold()] = true }
+    const hits: { Hit } = {
+        for number, place in places
+        when scores[number] > 0 do
+            const _, name = split_name(place.name)
+            const size = #words_of(name)
+            const exact = if wanted[name:casefold()] then EXACT * (size - 1) else 0
+            -- of two names with the same words, the shorter one is about less else
+            const score = scores[number] - size * 0.1 + exact
+            give .{ place, score }
+    }
+    table.sort(hits, function(a: Hit, b: Hit): boolean
+        return if a.score == b.score then a.place.path < b.place.path else a.score > b.score
+    end)
+    return hits
+end
+
+--- The longest signature shown
+const LONGEST = 150
+
+--- How the code at `place` declares it, on one line
+export function signature_of(place: Place): string
+    const lines = (fs.file.try_read(place.path) or ""):split("\n")
+    -- allow(text-builder): the parts are joined with a space
+    const written: { string } = {}
+    for number = place.line, math.min(place.last_line, place.line + 12) do
+        const code = (lines[number] or ""):trim()
+        break if code == "{"
+
+        table.insert(written, code)
+        break if code:endswith("{") or code:endswith(")") or code:endswith(";")
+    end
+    const signature = table.concat(written, " "):gsub("%s*{$", "")
+    -- allow(byte-cut): a signature is ASCII
+    return if #signature > LONGEST then `{signature:sub(1, LONGEST)}...` else signature
+end

@@ -1,0 +1,331 @@
+--[=[
+    Finds the prose in a file: website strings, markdown paragraphs, and comments
+]=]
+
+const config = require("@checks/shared/config")
+const native = require("./native")
+const sentences = require("./sentences")
+const comment_style = require("@checks/code/comment_style")
+const code_lint = require("@checks/code/code_lint")
+
+--- A run of prose and the lines it's on
+export type Paragraph = {
+    first: number,
+    last: number,
+    text: string,
+    --- an error or lint message
+    error: boolean?,
+    --- what's wrong with how the comment is written, for a paragraph whose words aren't checked
+    style: string?,
+}
+
+--- How much the user cares about prose from a file, lowest first
+export ERRORS = 0
+--- Website pages, the second most important after error messages
+export WEBSITE = 1
+--- Markdown docs
+export DOCS = 2
+--- Comments in code other than C++
+export COMMENTS = 3
+--- Comments in C and C++ matter least
+export NATIVE_COMMENTS = 4
+
+--- How a language writes comments
+type Syntax = {
+    line: string,
+    block_open: string?,
+    block_close: string?,
+}
+
+const LUAU: Syntax = {
+    line = "%-%-+",
+    block_open = "%-%-%[=*%[",
+    block_close = "%]=*%]",
+}
+const C_LIKE: Syntax = {
+    line = "//+!?",
+    block_open = "/%*+",
+    block_close = "%*/",
+}
+const HASH: Syntax = {
+    line = "#+",
+}
+
+const SYNTAXES: { [string]: Syntax? } = {
+    luau = LUAU,
+    luwu = LUAU,
+    lua = LUAU,
+    c = C_LIKE,
+    cpp = C_LIKE,
+    h = C_LIKE,
+    hpp = C_LIKE,
+    rs = C_LIKE,
+    js = C_LIKE,
+    ts = C_LIKE,
+    py = HASH,
+    sh = HASH,
+}
+
+--- A string shorter than this many words is a label or an identifier
+const MIN_STRING_WORDS = 5
+
+--- Files whose prose isn't gated: agent notes, scratch files, saved review copies, and the style guides that quote bad examples
+export function is_skipped(path: string): boolean
+    const name = path:match("([^/]+)$") or path
+    return name:endswith("CLAUDE.md")
+        or name == "STYLE.md"
+        or name == "READERS.md"
+        or path:startswith("/tmp/")
+        or (path:contains("/.claude/") and not path:contains("/.claude/worktrees/"))
+        -- saved copies of files under review must stay word for word
+        or path:startswith(`{config.REVIEWS}/`)
+end
+
+--- Whether `path` holds a website page. A page's strings are the text people read.
+const function is_website_page(path: string): boolean
+    return config.website_page(path) ~= nil
+end
+
+--- How much the user cares about prose in the file at `path`
+export function priority(path: string): number
+    return WEBSITE if path:contains("/luwu-website/")
+    return DOCS if path:endswith(".md")
+    return NATIVE_COMMENTS if path:match("%.[ch]p?p?$")
+
+    return COMMENTS
+end
+
+--- Joins consecutive prose lines into paragraphs. A list item is read by itself.
+const function joined(prose_lines: { [number]: string? }, count: number): { Paragraph }
+    const paragraphs: { Paragraph } = {}
+    local current: { string } = {}
+    local first = 0
+    const function finish(last: number)
+        if #current > 0 then
+            table.insert(paragraphs, {
+                first = first,
+                last = last,
+                text = table.concat(current, " "),
+            })
+        end
+        current = {}
+    end
+
+    for number = 1, count do
+        const text = prose_lines[number]
+        if text == nil or text == "" then
+            finish(number - 1)
+            continue
+        end
+        if text:match("^[%-%*] ") or text:match("^%d+%. ") then
+            finish(number - 1)
+        end
+        if #current == 0 then
+            first = number
+        end
+        table.insert(current, (text:gsub("^[%-%*] ", "")))
+    end
+    finish(count)
+    return paragraphs
+end
+
+--- The text of each markdown line that's prose, by line number. Headings, tables, and code blocks aren't.
+const function markdown_lines(lines: { string }): { [number]: string? }
+    const found: { [number]: string? } = {}
+    local fenced = false
+    for number, line in lines do
+        const trimmed = line:trim()
+        if trimmed:startswith("```") then
+            fenced = not fenced
+            continue
+        end
+        const is_prose = not fenced and not trimmed:match("^[#|<]")
+        if is_prose then
+            found[number] = trimmed
+        end
+    end
+    return found
+end
+
+--- Whether a comment's text is an indented C++ declaration, like `    bool commit(); // what it does`
+const function is_code_sample(text: string): boolean
+    return text:find("^%s%s%s%s+.*%)%s*;") ~= nil
+end
+
+--- The text of each comment line with its marker removed, by line number. Code samples are left out.
+const function comment_lines(lines: { string }, syntax: Syntax): { [number]: string? }
+    const found: { [number]: string? } = {}
+    local in_block = false
+    local fenced = false
+    for number, line in lines do
+        local text = line:trim()
+        const block_open = syntax.block_open
+        const block_close = syntax.block_close
+        if not in_block and block_open ~= nil and text:find(`^{block_open}`) then
+            in_block = true
+            text = (text:gsub(`^{block_open}`, ""))
+        elseif not in_block then
+            const marker = `^{syntax.line}`
+            continue if not text:find(marker) or text:startswith("#!") or text:startswith("--!")
+            text = (text:gsub(marker, ""))
+            continue if is_code_sample(text)
+        end
+
+        if in_block and block_close ~= nil and text:find(block_close) then
+            in_block = false
+            text = (text:gsub(`{block_close}.*$`, ""))
+        end
+
+        text = text:trim()
+        if text:startswith("```") then
+            fenced = not fenced
+            continue
+        end
+        if not fenced then
+            found[number] = (text:gsub("^%*%s?", ""))
+        end
+    end
+    return found
+end
+
+--[=[
+    Where the string that opens at `from` with `quote` closes, or the end of the file. Braces in a backtick string
+    can hold more strings.
+]=]
+const function string_end(source: string, from: number, quote: string): number
+    local at = from + 1
+    local depth = 0
+    while at <= #source do
+        const char = source:sub(at, at)
+        if char == "\\" then
+            at += 2
+            continue
+        end
+        if quote == "`" and char == "{" then
+            depth += 1
+        elseif depth > 0 and char == "}" then
+            depth -= 1
+        elseif depth > 0 and char is "\"" | "`" then
+            at = string_end(source, at, char)
+        elseif depth == 0 and char == quote then
+            return at
+        end
+        at += 1
+    end
+    return #source
+end
+
+const function line_count(text: string): number
+    local _, count = text:gsub("\n", "\n")
+    return count
+end
+
+--- A string's contents as a reader sees them: interpolations become code spans and escapes are undone
+const function readable(body: string): string
+    const text = body
+        :gsub("\\z%s*", "")
+        :gsub("%b{}", "`code`")
+        :replace("\\n", " ")
+        :gsub("\\(.)", "%1")
+    return (text:gsub("%s+", " ")):trim()
+end
+
+--- The sentences a page's quoted strings hold. Comments and `[[ ]]` code samples are passed over.
+const function page_strings(source: string): { Paragraph }
+    const found: { Paragraph } = {}
+    local at = 1
+    local line = 1
+    while at <= #source do
+        const next_at = source:find("[\"`%[%-]", at)
+        break if not next_at
+
+        line += line_count(source:sub(at, next_at - 1))
+        const char = source:sub(next_at, next_at)
+        local finish = next_at
+        if const long_level = source:match("^%-?%-?%[(=*)%[", next_at) then
+            const _, closed = source:find(`]{long_level}]`, next_at, true)
+            finish = closed or #source
+        elseif source:sub(next_at, next_at + 1) == "--" then
+            finish = (source:find("\n", next_at, true) or #source + 1) - 1
+        elseif char is "\"" | "`" then
+            finish = string_end(source, next_at, char)
+            const text = readable(source:sub(next_at + 1, finish - 1))
+            if sentences.word_count(text) >= MIN_STRING_WORDS then
+                const last = line + line_count(source:sub(next_at, finish))
+                table.insert(found, {
+                    first = line,
+                    last = last,
+                    text = text,
+                })
+            end
+        end
+        line += line_count(source:sub(next_at, finish))
+        at = finish + 1
+    end
+    return found
+end
+
+--- Whether the file at `path` is in a language whose comments can be read
+export function has_comments(path: string): boolean
+    return not is_skipped(path) and SYNTAXES[path:match("%.([%a]+)$") or ""] ~= nil
+end
+
+--- The comments in the code file at `path` holding `content`
+export function comments(path: string, content: string): { Paragraph }
+    return {} if is_skipped(path)
+
+    const syntax = SYNTAXES[path:match("%.([%a]+)$") or ""] or return {}
+    const lines = content:split("\n")
+    return joined(comment_lines(lines, syntax), #lines)
+end
+
+--- The prose in the file at `path` holding `content`
+export function paragraphs(path: string, content: string): { Paragraph }
+    return {} if is_skipped(path)
+    return page_strings(content) if is_website_page(path)
+
+    const extension = path:match("%.([%a]+)$") or return {}
+    const lines = content:split("\n")
+    return joined(markdown_lines(lines), #lines) if extension == "md"
+
+    const syntax = SYNTAXES[extension] or return {}
+    const found = joined(comment_lines(lines, syntax), #lines)
+    if syntax == LUAU then
+        for _, problem in comment_style.problems(content) do
+            table.insert(found, {
+                first = problem.first,
+                last = problem.last,
+                text = `[comment-style] "{problem.text}"`,
+                style = problem.instruction,
+            })
+        end
+        for _, finding in code_lint.findings(content, extension == "luwu", path) do
+            table.insert(found, {
+                first = finding.line,
+                last = finding.line,
+                text = finding.text,
+                style = finding.instruction,
+            })
+        end
+    end
+    if native.is_luwu_source(path) then
+        for _, message in native.messages(content) do
+            table.insert(found, {
+                first = message.first,
+                last = message.last,
+                text = message.text,
+                error = true,
+            })
+        end
+        for _, suggestion in native.suggestions(content) do
+            table.insert(found, {
+                first = suggestion.first,
+                last = suggestion.last,
+                text = `[did-you-mean] "{suggestion.text}"`,
+                error = true,
+                style = native.SUGGESTION_ADVICE,
+            })
+        end
+    end
+    return found
+end

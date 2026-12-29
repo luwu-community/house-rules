@@ -1,0 +1,459 @@
+--[=[
+    Rules for the C++ mistakes that keep coming back in Luwu: undefined conversions, uncounted recursion, and
+    pointers that outlive what they point to
+]=]
+-- allow-file(ascii): C++ names, brackets, and keywords are ASCII
+const .{ CppRule } = require("./cpp_rule")
+const cpp_source = require("./cpp_source")
+const .{ Source } = cpp_source
+
+type Lines = { number }
+type Body = cpp_source.Body
+type Patterns = { string }
+
+--- Matches `name` as a whole word
+const function word(name: string): string
+    return `%f[%w_]{name}%f[^%w_]`
+end
+
+--- Whether `code` matches one of `patterns`
+const function matches_any(code: string, patterns: Patterns): boolean
+    for _, pattern in patterns do
+        return true if code:find(pattern)
+    end
+    return false
+end
+
+--- Whether a line of code from `first` to `last` matches one of `patterns`
+const function finds_any(source: Source, first: number, last: number, patterns: Patterns): boolean
+    for _, pattern in patterns do
+        return true if source:finds(first, last, pattern)
+    end
+    return false
+end
+
+--- The integer types a cast can name
+const INTEGERS: Patterns = {
+    "int", "unsigned", "unsigned int", "long long", "unsigned long long", "size_t", "int8_t", "uint8_t", "int16_t",
+    "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+}
+
+--- Calls that give a script's number. `nvalue` of anything else is mostly a slot number the VM stored.
+const SCRIPT_NUMBERS: Patterns = {
+    "^[%(%s]*luaL_checknumber%(",
+    "^[%(%s]*luaL_optnumber%(",
+    "^[%(%s]*lua_tonumberx?%(L, %d",
+    "^[%(%s]*nvalue%(args?%d*%f[%W]",
+
+}
+
+--- What `code` casts to an integer type and the code before that cast, or nil
+const function cast_in(code: string): (string?, string)
+    const patterns = {
+        for _, integer in INTEGERS
+        for _, pattern in {
+            `^(.-)%f[%w_]{integer}(%b())`,
+            `^(.-)static_cast<{integer}>(%b())`,
+            `^(.-)%({integer}%)([%w_]+%f[^%w_]%(?[^%(]*)`,
+        }
+        give pattern
+    }
+    table.insert(patterns, "^(.-)%f[%w_]luai_num2int%([^,]+,(.*)$")
+    table.insert(patterns, "^(.-)%f[%w_]luai_num2long%([^,]+,(.*)$")
+    for _, pattern in patterns do
+        const before, operand = code:match(pattern)
+        if before and operand and operand ~= "()" then
+            return operand, before
+        end
+    end
+    return nil, ""
+end
+
+--- Code that compares `name` with a bound or passes it to a function that does
+const function range_checks(name: string): Patterns
+    return {
+        `{word(name)}%s*[<>]`,
+        `[<>]=?%s*{word(name)}`,
+        `%f[%w_]fabsf?%({name}%)%s*<`,
+        `%f[%w_]is%w*position%({word(name)}`,
+        `%f[%w_]%w*[iI]n[rR]ange%w*%({word(name)}`,
+        `%f[%w_]%w*[cC]heck%w*%({word(name)}`,
+    }
+end
+
+const function is_double_cast(source: Source, number: number): boolean
+    const operand, before = cast_in(source:code(number))
+    const body = source:body(number)
+    return false if not operand or not body
+    return true if matches_any(operand, SCRIPT_NUMBERS)
+
+    const name = operand:match("^[%(%s]*([%a_][%w_]*)[%)%s;,]*$") or return false
+    const is_double = source:finds(body.first, number, `%f[%w_]double {word(name)}`)
+    return false if not is_double
+
+    const checks = range_checks(name)
+    return not matches_any(before, checks) and not finds_any(source, body.first, number - 1, checks)
+end
+
+--- Names that show a function counts recursion depth or remembers the values it visited
+const COUNTERS: Patterns = {
+    "[Rr]ecursion", "nCcalls", "[Dd]epth", "[Ll]imit", "[Vv]isited", "[Ss]een", "StackGuard", "[Bb]udget", "[Ll]evel",
+}
+
+--- A call spread over more lines than this isn't read
+const MAX_CALL_LINES = 12
+
+--- The arguments of the call to the enclosing function on line `number`, or nil. A call on another object isn't one.
+const function own_call(source: Source, body: Body, number: number): { string }?
+    return nil if number <= body.open
+
+    const code = source:code(number)
+    const call = `%f[%w_]{body.name}%s*(%(.*)$`
+    const from = code:match(call) or return nil
+    const other_object =
+        code:find(`[%.>:]%s*{body.name}%s*%(`) ~= nil
+        and code:find(`this%->{body.name}%s*%(`) == nil
+    return nil if other_object
+
+    const rest = {
+        for below = number + 1, math.min(body.last, number + MAX_CALL_LINES)
+        give source:code(below)
+    }
+    const text = `{from} {table.concat(rest, " ")}`
+    const inside = text:match("^%b()") or return nil
+    return cpp_source.split_arguments(inside:sub(2, -2))
+end
+
+--- Whether the file defines or declares two functions named `name`
+const function is_overloaded(source: Source, name: string): boolean
+    local signature: string? = nil
+    for number, line in source.lines when line:contains(name) do
+        const inside = source:capture(number, `^%s*[%a_][%w_:<>%*&, ]*[%s%*&]~?[%w_:]*%f[%w_]{name}(%b())`)
+        continue if not inside or line:find("^%s*return ") or line:find("^%s*else ")
+
+        const params = inside:gsub("%s*[%w_]+([,%)])", "%1")
+        return true if signature and signature ~= params
+        signature = params
+    end
+    return false
+end
+
+--- The added calls that make a function call itself without counting how deep it is
+const function uncounted_calls(source: Source, is_wrong: (Body, { string }) -> boolean): Lines
+    return {
+        for _, number in source.added
+        when const body = source:body(number)
+        when const arguments = own_call(source, body, number)
+        when #arguments == #body.params or body.name:find("^parse%u") ~= nil
+        when is_wrong(body, arguments)
+        when not finds_any(source, body.first, body.last, COUNTERS)
+        when not is_overloaded(source, body.name)
+        give number
+    }
+end
+
+--- Calls that go to the next item of a list, like `visitArms(arms, index + 1)`
+const function recursion_per_item(source: Source): Lines
+    return uncounted_calls(source, function(_: Body, arguments: { string }): boolean
+        for _, argument in arguments do
+            return true if argument:find("^[%w_]+ %+ 1$")
+        end
+        return false
+    end)
+end
+
+const function parser_recursion(source: Source): Lines
+    return uncounted_calls(source, function(body: Body): boolean
+        return body.name:find("^parse%u") ~= nil
+    end)
+end
+
+--- Folders of code that walk a script's data. No parser limits how deep that data nests.
+const SCRIPT_CODE: Patterns = { "/VM/", "/Serialization/", "/AstLib/", "/AnalysisApi/", "/Config/" }
+
+const function script_recursion(source: Source): Lines
+    return {} if not matches_any(source.path, SCRIPT_CODE)
+    return uncounted_calls(source, function(): boolean
+        return true
+    end)
+end
+
+const function is_narrowed_constant(source: Source, number: number): boolean
+    const name = source:capture(number, "LOP_LOADK,.*int16_t%(([%w_]+)%)") or return false
+    const body = source:body(number) or return false
+    return not source:finds(body.first, number, `{word(name)}%s*<`)
+end
+
+const function is_unchecked_import(source: Source, number: number): boolean
+    source:capture(number, "BytecodeBuilder::getImportId%(") or return false
+    const body = source:body(number) or return false
+    return not source:finds(body.first, number, "1024")
+end
+
+const function is_overflowing_length(source: Source, number: number): boolean
+    const offset = source:capture(number, "%f[%w_]int%([%w_%.%->]*len[%w_]*%)%s*%-%s*([%a_][%w_]*)")
+        or return false
+    const body = source:body(number) or return false
+    return not source:finds(body.first, number, `{word(offset)}%s*[<>]`)
+end
+
+const function reads_builtin_closure(source: Source, number: number): boolean
+    const name = source:capture(number, "%f[%w_]([%a_][%w_]*)%->l%.") or return false
+    const body = source:body(number) or return false
+    const may_be_builtin = source:finds(body.first, number, `{word(name)}%s*=%s*luaR_accessor%(`)
+    return may_be_builtin and not source:finds(body.first, number, "isC%f[^%w_]")
+end
+
+--- Calls that can move the Lua stack: they grow it, run script code, or take a GC step
+const MOVES_STACK: Patterns = {
+    "%f[%w_]lua_p?call%(",
+    "%f[%w_]luaD_call%w*%(",
+    "%f[%w_]luaD_growstack%(",
+    "%f[%w_]lua[DL_]*_checkstack%(",
+    "%f[%w_]ensure_stack%(",
+    "%f[%w_]luaC_checkGC%(",
+    "%f[%w_]lua_[gs]etfield%(",
+    "%f[%w_]lua_[gs]etglobal%(",
+    "%f[%w_]lua_[gs]ettable%(",
+    "%f[%w_]luaL_tolstring%(",
+    "%f[%w_]luaL_callmeta%(",
+    "%f[%w_]luaV_tostring%(",
+    "%f[%w_]luaV_equalval%(",
+    "%f[%w_]luaV_lessthan%(",
+    "%f[%w_]luaV_concat%(",
+    "%f[%w_]luaV_[gs]ettable%(",
+    "%f[%w_]equalobj%(",
+}
+
+--- The name of the pointer into the Lua stack that `code` declares, or nil
+const function stack_pointer(code: string): string?
+    const name, value = code:match("^%s*StkId%s+([%w_]+)%s*=%s*(.+)$")
+    const pointer, address = code:match("^%s*c?o?n?s?t?%s*TValue%*%s*([%w_]+)%s*=%s*(.+)$")
+    const written = value or address or return nil
+    const into_stack =
+        written:find("^L%->base") ~= nil
+        or written:find("^L%->top") ~= nil
+        or written:find("^index2addr%(") ~= nil
+        or written:find("^luaA_toobject%(") ~= nil
+    return if into_stack then name or pointer else nil
+end
+
+--- Whether `code` leaves the block it's in
+const function leaves(code: string): boolean
+    return code:find("^%s*return%f[^%w_]") ~= nil
+        or code:find("^%s*break;") ~= nil
+        or code:find("^%s*continue;") ~= nil
+end
+
+--[=[
+    The line that uses the stack pointer declared on line `declared` after a call that can move the stack, and that call.
+    A call in a block that leaves the function or loop doesn't reach the code after the block.
+]=]
+const function stale_use(source: Source, body: Body, declared: number, name: string): { number }
+    local moved = 0
+    local moved_indent = 0
+    local left = false
+    for number = declared + 1, body.last - 1 do
+        const code = source:code(number)
+        continue if not code:find("%S")
+
+        const indent = cpp_source.indent_of(source.lines[number])
+        break if indent < cpp_source.indent_of(source.lines[declared])
+        break if code:find(`{word(name)}%s*=[^=]`)
+
+        if moved > 0 and left and indent < moved_indent then
+            moved = 0
+        end
+        return { number, moved, declared } if moved > 0 and cpp_source.uses(code, name)
+
+        if moved > 0 then
+            left = left or (indent == moved_indent and leaves(code))
+        elseif matches_any(code, MOVES_STACK) and not leaves(code) then
+            moved = number
+            moved_indent = indent
+            left = false
+        end
+    end
+    return {}
+end
+
+--- The first of `lines` that the edit added, or nil
+const function first_added(source: Source, lines: Lines): number?
+    for _, number in lines when source:adds(number) do
+        return number
+    end
+    return nil
+end
+
+const function stale_stack_pointers(source: Source): Lines
+    return {
+        for _, body in source:touched()
+        for declared = body.open, body.last
+        when const name = stack_pointer(source:code(declared))
+        when const added = first_added(source, stale_use(source, body, declared, name))
+        give added
+    }
+end
+
+--- Calls that pop a value from the Lua stack
+const POPS: Patterns = {
+    "%f[%w_]lua_pop%(", "%f[%w_]lua_settop%(", "%f[%w_]lua_remove%(", "%f[%w_]lua_replace%(",
+}
+
+--- The line that uses the string read on line `read` into `name` after a call that pops it, and line `read`
+const function popped_use(source: Source, body: Body, read: number, name: string): Lines
+    local popped = false
+    for number = read + 1, body.last - 1 do
+        const code = source:code(number)
+        break if code:find(`{word(name)}%s*=[^=]`)
+        return { number, read } if popped and cpp_source.uses(code, name)
+
+        popped = popped or matches_any(code, POPS)
+    end
+    return {}
+end
+
+const function popped_strings(source: Source): Lines
+    return {
+        for _, body in source:touched()
+        for read = body.open, body.last
+        when const name = source:capture(read, "%f[%w_]([%w_]+)%s*=%s*lua_to%w*string%w*%(L, %-1")
+        when source:finds(body.first, read, `char%*%s*{word(name)}`)
+        when const added = first_added(source, popped_use(source, body, read, name))
+        give added
+    }
+end
+
+const function is_unchecked_push(source: Source, number: number): boolean
+    source:capture(number, "%f[%w_]api_incr_top%(") or return false
+    const body = source:body(number) or return false
+    return not finds_any(source, body.first, number, { "ensure_stack", "checkstack%(" })
+end
+
+const function is_fixed_slot(source: Source, number: number): boolean
+    const writes = source:capture(number, "%f[%w_]lua_rawset%w*%(L, [2-9],")
+        or source:capture(number, "%f[%w_]lua_set%w+%(L, [2-9],")
+    const body = source:body(number)
+    return false if not writes or not body
+
+    const makes_table = finds_any(source, body.first, number, { "%f[%w_]lua_createtable%(", "%f[%w_]lua_newtable%(" })
+    return makes_table and not source:finds(body.first, number, "%f[%w_]lua_settop%(")
+end
+
+--- The rules this module holds
+export RULES: { CppRule } = {
+    CppRule {
+        name = "double-cast",
+        response = "Refuse",
+        instruction = "Convert this double with `luai_num2int64` or `luai_num2uint64` (`lnumutils.h`), read it with "
+            .. "`luaL_checkinteger`, or check its range before the cast. Casting NaN or a number outside the type's range "
+            .. "is undefined behavior.",
+        example = "static int f(lua_State* L)\n{\n    int count = int(luaL_checknumber(L, 2));\n}",
+        passes = "static int f(double n)\n{\n    if (n >= 0 && n < 256)\n        return int(n);\n    return int(offset);\n}",
+        breaks = is_double_cast,
+    },
+    CppRule {
+        name = "recursion-per-item",
+        response = "Refuse",
+        instruction = "Write this as a loop. A function that calls itself for the next item uses one C stack frame per item "
+            .. "and overflows the stack on a long list.",
+        example = "void visitArms(Arms arms, size_t index)\n{\n    visitArms(arms, index + 1);\n}",
+        passes = "void visitArms(Arms arms, int depth)\n{\n    visitArms(arms, depth + 1);\n}",
+        finds = recursion_per_item,
+    },
+    CppRule {
+        name = "parser-recursion",
+        response = "Refuse",
+        instruction = "Call `incrementRecursionCounter` in this function and restore `recursionCounter` before it returns. "
+            .. "Without the counter, nested source overflows the C stack.",
+        files = "/Ast/",
+        example = "AstExpr* Parser::parseIndex(AstExpr* expr)\n{\n    return parseIndex(expr);\n}",
+        passes = "AstExpr* Parser::parseIndex(AstExpr* expr)\n{\n    incrementRecursionCounter(\"index\");\n    return parseIndex(expr);\n}",
+        finds = parser_recursion,
+    },
+    CppRule {
+        name = "script-recursion",
+        response = "Tell",
+        instruction = "Count the depth against a named limit, or say what bounds it. A script can nest its data until this "
+            .. "recursion overflows the C stack.",
+        example = "static void write(lua_State* L, int index)\n{\n    write(L, index);\n}",
+        passes = "static void write(lua_State* L, int index)\n{\n    if (++L->nCcalls >= LUAI_MAXCCALLS)\n        return;\n    write(L, index);\n}",
+        finds = script_recursion,
+    },
+    CppRule {
+        name = "narrowed-constant",
+        response = "Refuse",
+        instruction = "Load this constant with `emitLoadK`. It switches to `LOP_LOADKX` when the index doesn't fit in "
+            .. "`int16_t`. A module with more than 32767 constants wraps the index and reads outside the constant table.",
+        files = "/Compiler/",
+        example = "void f(int32_t cid)\n{\n    bytecode.emitAD(LOP_LOADK, target, int16_t(cid));\n}",
+        passes = "void f(int32_t cid)\n{\n    if (cid < 32768)\n        bytecode.emitAD(LOP_LOADK, target, int16_t(cid));\n}",
+        breaks = is_narrowed_constant,
+    },
+    CppRule {
+        name = "unchecked-import",
+        response = "Refuse",
+        instruction = "Check that every constant index is below 1024 before calling `getImportId` and fall back to the long "
+            .. "form. An import id has 10 bits for each index.",
+        files = "/Compiler/",
+        example = "void f(int32_t id)\n{\n    uint32_t iid = BytecodeBuilder::getImportId(id);\n}",
+        passes = "void f(int32_t id)\n{\n    if (id < 1024)\n        iid = BytecodeBuilder::getImportId(id);\n}",
+        breaks = is_unchecked_import,
+    },
+    CppRule {
+        name = "length-minus-offset",
+        response = "Refuse",
+        instruction = "Check that the offset is between 0 and the length before subtracting it. The subtraction overflows `int` "
+            .. "for an offset near `INT_MIN`.",
+        example = "int f(size_t len, int offset)\n{\n    return int(len) - offset;\n}",
+        passes = "int f(size_t len, int offset)\n{\n    return offset >= 0 && unsigned(offset) <= len ? int(len) - offset : -1;\n}",
+        breaks = is_overflowing_length,
+    },
+    CppRule {
+        name = "builtin-closure",
+        response = "Refuse",
+        instruction = "Test `isC` before reading the closure's `l` fields. `luaR_accessor` can return a C function, and its "
+            .. "function pointer takes the place of the `Proto`.",
+        files = "/VM/",
+        example = "void f(lua_State* L)\n{\n    const Closure* cl = luaR_accessor(L);\n    use(cl->l.p);\n}",
+        passes = "void f(lua_State* L)\n{\n    const Closure* cl = luaR_accessor(L);\n    if (!cl->isC)\n        use(cl->l.p);\n}",
+        breaks = reads_builtin_closure,
+    },
+    CppRule {
+        name = "stale-stack-pointer",
+        response = "Refuse",
+        instruction = "Read the slot again after the call, or take the pointer after it. The Lua stack can move when a call grows "
+            .. "it, runs script code, or takes a GC step. The pointer then points at freed memory.",
+        example = "void f(lua_State* L, int idx)\n{\n    const TValue* o = index2addr(L, idx);\n    ensure_stack(L, 1);\n    setobj2s(L, L->top, o);\n}",
+        passes = "void f(lua_State* L, int idx)\n{\n    ensure_stack(L, 1);\n    const TValue* o = index2addr(L, idx);\n    if (ttisnil(o))\n    {\n        lua_call(L, 0, 0);\n        return;\n    }\n    setobj2s(L, L->top, o);\n}",
+        finds = stale_stack_pointers,
+    },
+    CppRule {
+        name = "popped-string",
+        response = "Refuse",
+        instruction = "Copy the string into a `std::string` before popping it, or pop it after the last use. Nothing else may "
+            .. "hold a popped string, and the next GC step can free it.",
+        example = "const char* f(lua_State* L)\n{\n    const char* name = lua_tostring(L, -1);\n    lua_pop(L, 1);\n    return name;\n}",
+        passes = "std::string f(lua_State* L)\n{\n    std::string name = lua_tostring(L, -1);\n    lua_pop(L, 1);\n    return name;\n}",
+        finds = popped_strings,
+    },
+    CppRule {
+        name = "unchecked-push",
+        response = "Refuse",
+        instruction = "Call `ensure_stack(L, 1)` before this push and before taking any pointer into the stack. Repeated calls "
+            .. "from C otherwise write past the end of the stack.",
+        files = "/VM/src/lapi%.cpp$",
+        example = "int f(lua_State* L)\n{\n    setnilvalue(L->top);\n    api_incr_top(L);\n}",
+        passes = "int f(lua_State* L)\n{\n    ensure_stack(L, 1);\n    setnilvalue(L->top);\n    api_incr_top(L);\n}",
+        breaks = is_unchecked_push,
+    },
+    CppRule {
+        name = "fixed-slot",
+        response = "Refuse",
+        instruction = "Call `lua_settop` with the number of parameters before creating the table, or use a negative index. "
+            .. "Extra arguments from the script otherwise take the slot this writes to.",
+        example = "static int f(lua_State* L)\n{\n    lua_createtable(L, 0, 0);\n    lua_rawseti(L, 2, 1);\n}",
+        passes = "static int f(lua_State* L)\n{\n    lua_settop(L, 1);\n    lua_createtable(L, 0, 0);\n    lua_rawseti(L, 2, 1);\n}",
+        breaks = is_fixed_slot,
+    },
+}

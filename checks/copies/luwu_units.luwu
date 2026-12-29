@@ -1,0 +1,241 @@
+--!optimize 2
+-- allow-file(number-list): positions in a file, read once
+-- allow-file(buried-guard): `name_of` gives a name for each kind of holder
+--!native
+--[=[
+    Finds the named functions, classes, traits, table types, and string unions in a Luwu or Luau file, for `copies.luwu` to
+    compare
+]=]
+-- allow-file(ascii): code tokens and byte offsets, not prose
+const shapes = require("./code_shapes")
+
+type Unit = shapes.Unit
+
+const KEYWORDS = shapes.word_set([[
+    and break const continue do else elseif end false for function give if in is local match nil not or repeat return
+    self then true try until when while export type class trait enum tag public private static shared own final expect
+    string number boolean unknown any never
+]])
+
+--- The end of the string or comment in long brackets that starts at `from`, or nil when there's none
+const function long_end(source: string, from: number): number?
+    const equals = string.match(source, "^%[(=*)%[", from) or return nil
+    const _, last = string.find(source, `]{equals}]`, from, true)
+    return last or #source
+end
+
+--- The end of the string whose quote is at `from`. A backtick string can span lines.
+const function quoted_end(source: string, from: number, quote: string): number
+    local position = from + 1
+    while true do
+        const at = string.find(source, `[\\{quote}]`, position) or return #source
+        return at if string.byte(source, at) ~= 92
+
+        position = at + 2
+    end
+end
+
+--- Splits Luwu into tokens without its comments. The second list has the byte that each token starts at.
+const function scan(source: string): ({ string }, { number })
+    const text: { string } = {}
+    const at: { number } = {}
+    local count = 0
+    local position = 1
+    const size = #source
+    while position <= size do
+        const _, blank_end = string.find(source, "^%s+", position)
+        position = if blank_end then blank_end + 1 else position
+        break if position > size
+
+        if string.find(source, "^%-%-", position) then
+            const line_end = string.find(source, "\n", position, true) or size
+            position = (long_end(source, position + 2) or line_end) + 1
+            continue
+        end
+
+        const byte = string.byte(source, position)
+        local last = position
+        if shapes.starts_name(byte) then
+            const _, stop = string.find(source, "^[%w_]+", position)
+            last = stop or position
+        elseif byte >= 48 and byte <= 57 then
+            const _, stop = string.find(source, "^[%w_%.]+", position)
+            last = stop or position
+        elseif byte is 34 | 39 | 96 then
+            last = quoted_end(source, position, string.char(byte))
+        elseif byte == 91 then
+            last = long_end(source, position) or position
+        end
+        count += 1
+        text[count] = string.sub(source, position, last)
+        at[count] = position
+        position = last + 1
+    end
+    return text, at
+end
+
+--- The tokens of some Luwu without its comments
+export function tokenize(source: string): { string }
+    const text = scan(source)
+    return text
+end
+
+--- The byte each line of `source` starts at
+export function line_starts(source: string): { number }
+    const starts = { 1 }
+    for at in string.gmatch(source, "()\n") do
+        table.insert(starts, (tonumber(at) or 0) + 1)
+    end
+    return starts
+end
+
+--- The tokens of some Luwu without its comments, each with its place
+export function placed_tokens(source: string): shapes.Tokens
+    const text, at = scan(source)
+    const starts = line_starts(source)
+    const lines: { number } = {}
+    local line = 1
+    for index, position in at do
+        while starts[line + 1] and starts[line + 1] <= position do
+            line += 1
+        end
+        lines[index] = line
+    end
+    return .{ text, at, line = lines }
+end
+
+--- The name a function is declared or assigned under, or nil for one that's only passed along
+const function name_of(func: ast.Function): string?
+    const holder = func:parent()
+    return holder.binding.name if holder is ast.LocalFunction
+    return holder.target:original() if holder is ast.FunctionAssignment
+    if holder is ast.ClassFunction | ast.Method | ast.SelfMethod then
+        const declaration = holder:parent()
+        const owner = if declaration implements ast.ClassLike then `{declaration.binding.name}:` else ""
+        return owner .. holder.name
+    end
+    if holder is ast.Local then
+        return holder.bindings:at(1).name if #holder.bindings == 1
+    end
+    if holder is ast.Assignment then
+        const target = holder.targets:at(1)
+        return target:original() if #holder.targets == 1
+    end
+    if holder is ast.TableProperty then
+        return holder.key:original()
+    end
+    return nil
+end
+
+const function function_shape(func: ast.Function): shapes.Shape
+    const locals: { [string]: true? } = {
+        for binding in func:query(ast.Binding)
+        give [binding.name] = true
+    }
+    const signature = {
+        for _, param in func.params
+        when const annotation = param.binding.annotation
+        for _, token in tokenize(annotation:original())
+        give token
+    }
+    return shapes.of_function(signature, tokenize(func.body:original()), .{ locals, keywords = KEYWORDS })
+end
+
+--- The fields of a class, trait, or record type as they're gathered
+class Fields
+    names: { string } = {}
+    types: { string } = {}
+    --- the fields without the functions
+    listed: { shapes.Field } = {}
+
+    --- Adds the field that `node` declares
+    function add_field(self, name: string, annotation: ast.Node?, node: ast.Node)
+        const first = node:location()
+        table.insert(self.listed, .{ name, line = first.line })
+        self:add(name, annotation)
+    end
+
+    function add(self, name: string, annotation: ast.Node?)
+        table.insert(self.names, name)
+        table.insert(self.types, if annotation then table.concat(tokenize(annotation:original()), " ") else "")
+    end
+
+    --- The shape of what was gathered, or nil when it's too little to compare
+    function shape(self): shapes.Shape?
+        return if #self.names >= 2 then shapes.of_record(self.names, self.types) else nil
+    end
+end
+
+--- The shape of a class or trait: its fields and the names of its functions. The list has only the fields.
+const function class_shape(declaration: ast.ClassLike): (shapes.Shape?, { shapes.Field }?)
+    const fields = Fields {}
+    if const params = declaration.params then
+        for _, param in params do
+            fields:add_field(param.binding.name, param.binding.annotation, param)
+        end
+    end
+    for _, member in declaration.members do
+        if member is ast.Field | ast.ExpectedField then
+            fields:add_field(member.name, member.annotation, member)
+        elseif not member.name:startswith("__") then
+            fields:add(`{member.name}()`)
+        end
+    end
+    return fields:shape(), fields.listed
+end
+
+--- The shape of a table type or a union of strings, or nil for any other type. A table type also has a list of its fields.
+const function alias_shape(value: ast.Type): (shapes.Shape?, { shapes.Field }?)
+    if value is ast.TableType then
+        const fields = Fields {}
+        for _, property in value.props do
+            fields:add_field(property.name, property.annotation, property)
+        end
+        return fields:shape(), fields.listed
+    end
+    if value is ast.UnionType then
+        const names = {
+            for _, token in tokenize(value:original())
+            when token:startswith("\"")
+            give token:replace("\"", "")
+        }
+        return if #names >= 3 then shapes.of_names(names) else nil
+    end
+    return nil
+end
+
+--- Every named function, class, trait, and compared type alias in `source`, or none when it doesn't parse
+export function find(source: string): { Unit }
+    const parsed = ast.parse(source)
+    const found: { Unit } = {}
+    const starts = line_starts(source)
+    const function add(kind: shapes.Kind, name: string, node: ast.Node, shape: shapes.Shape?, fields: { shapes.Field }?)
+        return if shape == nil
+
+        const first, last = node:location()
+        table.insert(found, {
+            kind = kind,
+            name = name,
+            line = first.line,
+            last_line = last.line,
+            from = starts[first.line] + first.column - 1,
+            to = starts[last.line] + last.column - 1,
+            shape = shape,
+            fields = fields,
+        })
+    end
+
+    if parsed is Ok(doc) then
+        for func in doc:query(ast.Function) when const name = name_of(func) do
+            add("Function", name, func:parent() or func, function_shape(func))
+        end
+        for declaration in doc:query(ast.ClassLike) do
+            add("Record", declaration.binding.name, declaration, class_shape(declaration))
+        end
+        for alias in doc:query(ast.TypeAlias) do
+            const kind = if alias.value is ast.UnionType then "Names" else "Record"
+            add(kind, alias.name, alias, alias_shape(alias.value))
+        end
+    end
+    return found
+end

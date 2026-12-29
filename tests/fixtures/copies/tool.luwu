@@ -1,0 +1,42 @@
+const fs = require("@std/fs")
+
+type Entry = {
+    name: string,
+    size: number,
+    modified_at: number,
+}
+
+--- The entries of a folder, the biggest first
+const function biggest_first(folder: string): { Entry }
+    -- allow(comprehension): the copy test needs this code as the project it came from wrote it
+    const entries: { Entry } = {}
+    for _, path in fs.listdir(folder) do
+        const found = fs.file.from(path):metadata()
+        if found.modified_at then
+            table.insert(entries, {
+                name = path,
+                size = #path,
+                modified_at = found.modified_at.unix_timestamp,
+            })
+        end
+    end
+    table.sort(entries, function(a: Entry, b: Entry)
+        return a.size > b.size
+    end)
+    return entries
+end
+
+class Report
+    title = ""
+    lines: { string } = {}
+    width = 80
+    is_open = false
+
+    function add(self, line: string)
+        table.insert(self.lines, line:trim())
+    end
+end
+
+for _, entry in biggest_first(".") do
+    print(entry.name)
+end

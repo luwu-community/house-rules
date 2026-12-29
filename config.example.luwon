@@ -1,0 +1,16 @@
+-- Copy this file to `config.luwon` and keep only the lines you change. Each value here is the default.
+return {
+    -- the folder that holds your repositories; left out, it's the folder that house-rules is in
+    repositories = "~/Repositories",
+
+    -- your Luwu checkout, on the `integration` branch when you have one
+    luwu = "~/Repositories/luwu",
+    luwu_worktrees = "~/Repositories/luwu-worktrees",
+    luwu_lsp = "~/Repositories/luwu-lsp",
+    website = "~/Repositories/luwu-website",
+
+    -- where copyreview keeps the votes on wording
+    reviews = "~/Repositories/copyreview/reviews",
+
+    cache = "~/.cache",
+}

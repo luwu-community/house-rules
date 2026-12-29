@@ -1,0 +1,16 @@
+--[=[
+    A rule about how Luwu code is written, checked on the syntax tree. These are one person's requirements and stay out of
+    the language's linter.
+]=]
+
+export class CodeRule
+    name: string
+    --- what the writer is told to do
+    instruction: string
+    --- code that breaks the rule. The tests check that the rule flags it.
+    example: string
+    --- the nodes of a document that break the rule. The second argument is the document's file, when it has one.
+    finds: (ast.Document, string?) -> { ast.Node }
+    --- whether the fix needs syntax that Luau files don't have
+    needs_luwu: boolean = false
+end

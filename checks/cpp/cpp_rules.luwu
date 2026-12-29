@@ -1,0 +1,14 @@
+--[=[
+    Every C++ rule. To add one, add a `CppRule` to the module it fits and give it an `example` that
+    breaks the rule and C++ that `passes`.
+]=]
+const .{ CppRule } = require("./cpp_rule")
+const memory = require("./cpp_memory_rules")
+const review = require("./cpp_review_rules")
+
+--- Every rule. The ones about memory and crashes come first.
+export RULES: { CppRule } = {
+    for _, group in { memory.RULES, review.RULES }
+    for _, rule in group
+    give rule
+}
