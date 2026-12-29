@@ -1,5 +1,5 @@
 --[=[
-    For callers that aren't written in Luwu: `seal cli/prose.luwu <file> [fix|bug|note]` checks each paragraph of a text
+    For callers that aren't written in Luwu: `seal cli/prose.luwu <file> [note|fix|bug|error]` checks each paragraph of a text
     file and exits 1 when a rule is broken. In a Luau or Luwu file it checks the comments and the website strings.
 ]=]
 const env = require("@std/env")
@@ -13,12 +13,13 @@ const KINDS: { [string]: prose.Kind? } = {
     fix = "Fix",
     bug = "Bug",
     note = "Note",
+    error = "Error",
 }
 
 const path, word = env.args[1], env.args[2] or "note"
 const kind = KINDS[word]
 if not path or not kind then
-    output.ewriteln("usage: seal cli/prose.luwu <file> [fix|bug|note]")
+    output.ewriteln("usage: seal cli/prose.luwu <file> [note|fix|bug|error]")
     process.exit(2)
 end
 

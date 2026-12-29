@@ -1,8 +1,17 @@
+The samples in this folder come from these projects, all under the MIT license below:
+
+- Luwu, Luau, and Lua
+- luwu-lsp and luau-lsp (copies/Hover.cpp)
+- mluau, mlua, and rlua (copies/class_get.rs and copies/get_protected.rs)
+
 MIT License
 
 Copyright (c) 2026 Luwu contributors
 Copyright (c) 2019-2025 Roblox Corporation
 Copyright (c) 1994–2019 Lua.org, PUC-Rio.
+Copyright (c) 2022 JohnnyMorganz
+Copyright (c) 2019-2021 A. Orlenko
+Copyright (c) 2017 rlua
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in

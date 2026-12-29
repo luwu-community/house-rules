@@ -1,0 +1,59 @@
+--[=[
+    Checks the pages in `docs/` against the rules. Each rule is a `###` heading followed by one block of code. The code
+    after `Flagged` has to break the rule, and the code after `Instead` can't.
+]=]
+-- allow-file(ascii): Markdown and code
+const fs = require("@std/fs")
+const config = require("@checks/shared/config")
+
+--- One documented rule and its two pieces of code
+type Example = {
+    name: string,
+    flagged: string,
+    fixed: string,
+}
+
+--- Whether `code` breaks the rule `name`
+export type Breaks = (name: string, code: string) -> boolean
+
+const function read_page(page: string): string
+    return fs.readfile(`{config.ROOT}/docs/{page}.md`)
+end
+
+--- The example in `section`, the text from one rule's heading to the next. `marker` starts a comment in its language.
+const function example_in(section: string, marker: string): Example
+    const name = section:match("^([%w%-]+)`") or error(`no rule name in {section}`)
+    const code = section:match("```%w+\n(.-)\n```") or error(`{name} has no example`)
+    const start, middle = `{marker} Flagged\n`, `\n{marker} Instead\n`
+    const parts = code:split(middle)
+    assert(code:startswith(start) and #parts == 2, `the example of {name} isn't in two parts`)
+    return {
+        name = name,
+        flagged = parts[1]:replace(start, "", 1),
+        fixed = parts[2],
+    }
+end
+
+--- Checks that `page` documents every rule in `names` with an example that's right, and nothing else
+export function check_examples(page: string, marker: string, names: { string }, breaks: Breaks)
+    const documented: { [string]: true? } = {}
+    for index, section in read_page(page):split("\n### `") when index > 1 do
+        const example = example_in(section, marker)
+        const name = example.name
+        assert(table.find(names, name), `docs/{page}.md has a rule that doesn't exist: {name}`)
+        assert(breaks(name, example.flagged), `the flagged example of {name} in docs/{page}.md passes`)
+        assert(not breaks(name, example.fixed), `the fixed example of {name} in docs/{page}.md is flagged`)
+        documented[name] = true
+    end
+    for _, name in names do
+        assert(documented[name], `{name} isn't in docs/{page}.md`)
+    end
+end
+
+--- Checks that `page` names every rule in `names`
+export function check_names(page: string, names: { string })
+    const text = read_page(page)
+    for _, name in names do
+        assert(text:contains(`\`{name}\``), `{name} isn't in docs/{page}.md`)
+    end
+end

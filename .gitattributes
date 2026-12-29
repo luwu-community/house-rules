@@ -1,0 +1,6 @@
+# GitHub has no Luwu highlighting, and Luau is the closest language
+*.luwu linguist-language=Luau
+*.luwon linguist-language=Luau
+
+# Sample code from other projects isn't counted in the repository's languages
+tests/fixtures/** linguist-vendored

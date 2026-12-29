@@ -11,6 +11,7 @@ const code_rules = require("@checks/code/code_rules")
 const config = require("@checks/shared/config")
 const cpp_lint = require("@checks/cpp/cpp_lint")
 const cpp_rules = require("@checks/cpp/cpp_rules")
+const docs = require("./docs")
 
 const BADLY_COMMENTED = "--! A module header\n--!strict\n--- One line of docs\nconst a = 1\n--- A doc comment\n--- on two lines\n--[=[\n    --- not a doc comment\n    --- in a block\n]=]\n"
 const comment_problems = comment_style.problems(BADLY_COMMENTED)
@@ -509,6 +510,25 @@ const ABOVE_IT = `// allow(script-recursion): two levels at most\n{WRITER}`
 assert(not breaks(VM, "", ABOVE_IT)["script-recursion"], "a comment above the function didn't accept it")
 const EXPLAINED = WRITER:replace("    write", "    // allow(script-recursion): two levels at most\n    write")
 assert(not cpp_lint.still_breaks(VM, EXPLAINED, "script-recursion", "write(L, index);"), "an accepted line was kept")
+
+--- Any kind of rule
+type Named = { read name: string }
+
+--- The names of the rules in `all`, for the checks of the pages in `docs/`
+const function names_of(all: { read Named }): { string }
+    return { for _, rule in all give rule.name }
+end
+docs.check_names("prose", names_of(rules.RULES))
+docs.check_examples("luwu", "--", names_of(code_rules.RULES), function(name: string, code: string): boolean
+    assert(ast.parse(code) is Ok, `the example of {name} in docs/luwu.md doesn't parse`)
+    return reports(code, name)
+end)
+docs.check_examples("cpp", "//", names_of(cpp_rules.RULES), function(name: string, code: string): boolean
+    for _, rule in cpp_rules.RULES when rule.name == name do
+        return breaks(file_for(name, rule.files, rule.reads_tests), "", code)[name] == true
+    end
+    return false
+end)
 
 require("./copies")
 require("./rust")
