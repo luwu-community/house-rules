@@ -14,13 +14,19 @@ end
 --- The members of one class, as a set of their texts
 type Members = { [string]: true? }
 
---- The fields and methods of `class`, primary constructor parameters included
-const function members(class_node: ast.ClassLike): Members
+--- A declaration whose body can repeat another's: a class, or a tag with a `with` body
+type Declared = ast.Class | ast.Tag
+
+--- The fields and methods of a class or tag, primary constructor parameters included
+const function members(class_node: Declared): Members
+    const body = class_node.members or return {}
     const found: Members = {
-        for _, member in class_node.members
+        for _, member in body
         give [written(member)] = true
     }
-    const params = class_node.params or return found
+    const params = if class_node is ast.Class then class_node.params else nil
+    return found if not params
+
     for _, param in params do
         found[written(param)] = true
     end
@@ -43,9 +49,9 @@ export function repeated(doc: ast.Document): { ast.Node }
     const found: { ast.Node } = {}
     --- the members of each class already seen
     const earlier: { Members } = {}
-    const classes: { ast.ClassLike } = {
-        for node in doc:query(ast.ClassLike)
-        when node is ast.Class or node is ast.TagClass
+    const classes: { Declared } = {
+        for node in doc:query(ast.Node)
+        when node is ast.Class | ast.Tag
         give node
     }
     for _, class_node in classes do
