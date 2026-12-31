@@ -54,10 +54,29 @@ export function is_luwu_source(path: string): boolean
     return in_luwu and is_native(path) and not path:contains("/tests/") and not path:contains("/extern/")
 end
 
-const function line_of(source: string, at: number): number
-    const before = source:sub(1, at)
-    local _, count = before:gsub("\n", "\n")
-    return count + 1
+--- The byte offset where each of `lines` starts in the source they were split from
+const function line_starts(lines: { string }): { number }
+    const starts: { number } = {}
+    local at = 1
+    for number, line in lines do
+        starts[number] = at
+        at += #line + 1
+    end
+    return starts
+end
+
+--- The number of the line that holds the byte at `at`. It searches, because counting newlines again for each message is slow in a long file.
+const function line_of(starts: { number }, at: number): number
+    local low, high = 1, #starts
+    while low < high do
+        const middle = (low + high + 1) // 2
+        if starts[middle] <= at then
+            low = middle
+        else
+            high = middle - 1
+        end
+    end
+    return low
 end
 
 --- The end of the quoted string that opens at `from`
@@ -160,6 +179,7 @@ end
 export function messages(source: string): { Message }
     const found: { Message } = {}
     const lines = source:split("\n")
+    const starts = line_starts(lines)
     for _, reporter in REPORTERS do
         local from = 1
         while true do
@@ -167,8 +187,8 @@ export function messages(source: string): { Message }
             break if not start or not open
 
             const literals, closed = arguments_of(source, open)
-            const first = line_of(source, start)
-            const last = line_of(source, closed)
+            const first = line_of(starts, start)
+            const last = line_of(starts, closed)
             from = open + 1
             continue if near(lines, first - 3, first, DICTATED)
 
