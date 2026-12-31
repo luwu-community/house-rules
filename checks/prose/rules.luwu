@@ -625,6 +625,48 @@ const TIME_BEFORE_AS: { [string]: true? } = {
     often = true,
 }
 
+--- Words that can follow "does" when it stands for an earlier verb, as in "does for functions"
+const AFTER_DOES: { [string]: true? } = {
+    ["for"] = true,
+    ["in"] = true,
+    on = true,
+    with = true,
+    when = true,
+    today = true,
+    here = true,
+    elsewhere = true,
+}
+
+--- The most words between "as" and "does" in "as X already does"
+const LONGEST_COMPARED = 10
+
+--- Whether the "as" at `start` in `words` opens a comparison such as "as X does" or "as X already does for functions"
+const function compares_with_does(words: { string }, start: number, needs_already: boolean): boolean
+    for index = start + 1, math.min(start + LONGEST_COMPARED + 1, #words) do
+        continue if not (words[index] is "does" | "do" | "did")
+
+        const after = words[index + 1]
+        const has_already = words[index - 1] == "already" and after ~= "not"
+        return has_already or (not needs_already and (after == nil or AFTER_DOES[after] == true))
+    end
+    return false
+end
+
+--- Whether `sentence` adds a comparison such as "as X already does" after its main point. One that opens the sentence is fine.
+const function adds_as_does(sentence: string): boolean
+    for clause in sentence:gmatch("[^:;]+") do
+        for _, part in sentences.after_commas(clause) when part[1] == "as" do
+            return true if compares_with_does(part, 1, false)
+        end
+        const words = sentences.lowercase_words(clause)
+        for index, word in words when word == "as" and index > 1 do
+            continue if TIME_BEFORE_AS[words[index - 1]] or TIME_BEFORE_AS[words[index + 1] or ""]
+            return true if compares_with_does(words, index, true)
+        end
+    end
+    return false
+end
+
 --- The most words a name takes up between "as" and "reads" in "as X reads it"
 const LONGEST_READER = 4
 
@@ -914,6 +956,13 @@ const PATTERN_RULES: { Rule } = {
         breaks = as_someone_reads,
         instruction = "don't say \"as X reads it\": say what the thing is or what it holds",
         example = "A parameter as luwu-lsp reads it.",
+    },
+    Rule {
+        name = "as-x-does",
+        breaks = adds_as_does,
+        instruction = "don't add \"as X already does\" to the end: lead with the comparison and say what the two things share, as in "
+            .. "\"Attributes with arguments need brackets on types too\", or drop it",
+        example = "We require brackets around an attribute that has arguments, as function attributes already do.",
     },
     Rule {
         name = "trailing-as-them",

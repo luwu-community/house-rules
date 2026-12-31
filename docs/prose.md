@@ -29,6 +29,7 @@ The reader has to know what each word stands for.
 | `trailing-the-way` | "Parentheses split the object the way the constructor builds it." | "Parentheses split the object by position." |
 | `trailing-like` | "Patterns bind like the constructor takes it." | "Patterns bind by position." |
 | `trailing-as-them` | "Values bind in pairs as the caller passes them." | "The first value binds to the first name." |
+| `as-x-does` | "An attribute with arguments needs brackets, as it already does on functions." | "Attributes with arguments need brackets on types and functions alike." |
 | `as-x-reads-it` | "A parameter as the editor reads it." | "A parameter's name and type." |
 
 ## Clauses added after a comma

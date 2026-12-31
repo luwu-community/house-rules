@@ -417,6 +417,24 @@ for _, sentence in {
     assert(not flags(sentence, "Note")["as-x-reads-it"], `flagged: {sentence}`)
 end
 
+for _, sentence in {
+    "We require brackets around an attribute that has arguments, as Function Attribute Parameters already does for functions:",
+    "The trait needs them, as a trait's list does.",
+    "Luwu could allow expressions as statements in general, as Python and JavaScript do.",
+    "The value is copied as the older call already did.",
+} do
+    assert(flags(sentence, "Note")["as-x-does"], `not flagged: {sentence}`)
+end
+for _, sentence in {
+    "As function attributes already do, type attributes need brackets.",
+    "The pass stops early, as the parser does the check itself.",
+    "The value is kept, as it does not change.",
+    "The file closes as soon as the loader already does.",
+    "Pass the name as text, and the parser does the rest.",
+} do
+    assert(not flags(sentence, "Note")["as-x-does"], `flagged: {sentence}`)
+end
+
 --- A file in a Luwu checkout that a C++ rule reads
 const LUWU = config.LUWU
 const CPP_FILES = {
