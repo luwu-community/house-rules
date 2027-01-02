@@ -551,6 +551,11 @@ const function offers_code(sentence: string): boolean
     return found[verb] is "use" | "add" | "adds" | "introduce" | "introduces" and found[verb + 1] == "code"
 end
 
+--- Whether `sentence` opens by telling the reader what to do: "Write a list after `internal` to ..."
+const function opens_with_instruction(sentence: string): boolean
+    return FIX_VERBS[sentences.lowercase_words(sentence)[1] or ""] ~= nil
+end
+
 --- Whether `text` says what two or more code names do, one of them "only", and names no limitation
 const function only_compares(text: string): boolean
     const found = sentences.lowercase_words(text)
@@ -565,7 +570,8 @@ end
 
 --[=[
     Whether `text` offers a feature right after comparing older ones, and leaves the reader to work out what they can't do.
-    The comparison is in the sentence before the offer or in the two before it.
+    The comparison is in the sentence before the offer or in the two before it. When one of those is an instruction such as
+    "Write a list after `internal`", the offer is the next step of the instructions.
 ]=]
 const function implies_limitation(text: string): boolean
     const all = sentences.split(text)
@@ -574,8 +580,10 @@ const function implies_limitation(text: string): boolean
         when index > 1
         when offers_code(sentence)
     do
-        const before = table.concat(all, " ", math.max(1, index - 2), index - 1)
-        return true if only_compares(before)
+        const first = math.max(1, index - 2)
+        const instructs = opens_with_instruction(all[first]) or opens_with_instruction(all[index - 1])
+        const before = table.concat(all, " ", first, index - 1)
+        return true if only_compares(before) and not instructs
     end
     return false
 end

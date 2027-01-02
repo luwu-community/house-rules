@@ -447,6 +447,8 @@ for _, text in {
     "`first` only reads files, and `second` reads folders. Both return a list.",
     "`first` reads files, and `second` reads folders. Use `third` to read both.",
     "The loader only reads `first`. Use `second` to read the rest.",
+    "Write a list after `internal` to share the member only with the code inside those declarations. The class has to be in the list too if its code uses the member. Use `Self` for that:",
+    "Write `first` to share the member only with `second`. Use `third` for the rest.",
 } do
     assert(not flags(text, "Note")["implied-limitation"], `flagged: {text}`)
 end
