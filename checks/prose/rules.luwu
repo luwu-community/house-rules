@@ -552,9 +552,59 @@ const function offers_code(sentence: string): boolean
     return found[verb] is "use" | "add" | "adds" | "introduce" | "introduces" and found[verb + 1] == "code"
 end
 
---- Whether `sentence` opens by telling the reader what to do: "Write a list after `internal` to ..."
+--- Words other than a verb that can open a sentence right before "a", "the", or a code name
+const NOT_INSTRUCTIONS: { [string]: true? } = {
+    a = true,
+    an = true,
+    the = true,
+    each = true,
+    every = true,
+    one = true,
+    another = true,
+    any = true,
+    no = true,
+    our = true,
+    your = true,
+    that = true,
+    this = true,
+    although = true,
+    all = true,
+    as = true,
+    because = true,
+    both = true,
+    but = true,
+    code = true,
+    even = true,
+    from = true,
+    inside = true,
+    like = true,
+    only = true,
+    outside = true,
+    since = true,
+    though = true,
+    through = true,
+    today = true,
+    under = true,
+    unlike = true,
+    ["while"] = true,
+    ["and"] = true,
+    ["or"] = true,
+}
+
+--[=[
+    Whether `sentence` opens by telling the reader what to do: "Write a list after `internal` to ...". A verb that isn't in
+    `FIX_VERBS` counts when its object comes right after it, as in "Pass a list" or "Call `first`".
+]=]
 const function opens_with_instruction(sentence: string): boolean
-    return FIX_VERBS[sentences.lowercase_words(sentence)[1] or ""] ~= nil
+    const found = sentences.lowercase_words(sentence)
+    const opener = found[1] or return false
+    return true if FIX_VERBS[opener]
+    return false if NOT_INSTRUCTIONS[opener] or INTRODUCTIONS[opener]
+
+    -- "reads" isn't an instruction, and "pass" is
+    const is_inflected = opener:endswith("s") and not opener:endswith("ss")
+    return false if is_inflected
+    return found[2] is "a" | "an" | "the" | "each" | "every" | "your" | "code"
 end
 
 --- Whether `text` says what two or more code names do, one of them "only", and names no limitation

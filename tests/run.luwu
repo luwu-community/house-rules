@@ -439,6 +439,8 @@ for _, text in {
     "A `public` member can be used by all code, and a `private` one only by code inside the declaration. Use `internal` to share a member with the whole module, or only with the declarations in a list.",
     "`private` only lets code inside the class use a member, and `public` lets everyone use it. We add `internal` for members that some other code needs, but not all of it.",
     "`private` only lets the class use a member. `public` lets everyone use it. We add `internal` for the rest.",
+    "Only the class can use a `private` member, and all code can use a `public` one. Use `internal` to share a member with the module.",
+    "While a `public` member is open to all code, a `private` one is only for the class. Use `internal` to share a member with the module.",
 } do
     assert(flags(text, "Note")["implied-limitation"], `not flagged: {text}`)
 end
@@ -449,6 +451,8 @@ for _, text in {
     "The loader only reads `first`. Use `second` to read the rest.",
     "Write a list after `internal` to share the member only with the code inside those declarations. The class has to be in the list too if its code uses the member. Use `Self` for that:",
     "Write `first` to share the member only with `second`. Use `third` for the rest.",
+    "Pass a comma-separated list of nominal declarations to `internal` to share the member only with the code inside those declarations. The class has to be in the list too if its code uses the member. Use `Self` for that:",
+    "Call `first` to read only the names in `second`. Use `third` for the rest.",
     "`class.implements(Cat, Named)` returns `false` because only the objects of `Cat` have the field `name`. Use `table.find(class.traits(Cat), Named)` to check what the objects implement.",
 } do
     assert(not flags(text, "Note")["implied-limitation"], `flagged: {text}`)
