@@ -84,6 +84,7 @@ The rules in this group only apply to `fix` and `bug`.
 | `has-the-details` | "The RFC has the details." | Link the page, or cut the sentence. |
 | `short-take` | "Hexadecimal and binary literals take suffixes too." | "You can add a suffix to a hexadecimal or binary literal." |
 | `paired-code-examples` | "`[Health]` jumps to the trait and `[math.max]` links to the library docs." | "Click `[Health]` to open the trait or `[math.max]` to open the library docs." |
+| `implied-limitation` | "All code can use a `public` member, and only the class can use a `private` one. Use `internal` to share a member with the module." | "Today, two classes can't share a member without making it `public`. Use `internal` to share it with only the module." |
 | `passive-after-take` | "Any error that no arm takes is raised again." | "If no arm matches the error, `try` raises it again." |
 | `errors-explain` | "Errors explain their jargon in a Help note." | "When an error uses jargon, a Help note under it explains the term." |
 | `in-the-order` | "Methods are listed in the order the menu shows." | "Methods are in alphabetical order." |

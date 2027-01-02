@@ -435,6 +435,22 @@ for _, sentence in {
     assert(not flags(sentence, "Note")["as-x-does"], `flagged: {sentence}`)
 end
 
+for _, text in {
+    "A `public` member can be used by all code, and a `private` one only by code inside the declaration. Use `internal` to share a member with the whole module, or only with the declarations in a list.",
+    "`private` only lets code inside the class use a member, and `public` lets everyone use it. We add `internal` for members that some other code needs, but not all of it.",
+    "`private` only lets the class use a member. `public` lets everyone use it. We add `internal` for the rest.",
+} do
+    assert(flags(text, "Note")["implied-limitation"], `not flagged: {text}`)
+end
+for _, text in {
+    "Today, two classes that work together can't share a member without making it `public`, and then every other module can use it too. Use `internal` to share the member with only the current module, or with only the declarations that you list.",
+    "`first` only reads files, and `second` reads folders. Both return a list.",
+    "`first` reads files, and `second` reads folders. Use `third` to read both.",
+    "The loader only reads `first`. Use `second` to read the rest.",
+} do
+    assert(not flags(text, "Note")["implied-limitation"], `flagged: {text}`)
+end
+
 --- A file in a Luwu checkout that a C++ rule reads
 const LUWU = config.LUWU
 const CPP_FILES = {

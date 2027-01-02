@@ -523,6 +523,63 @@ const function pairs_code_examples(sentence: string): boolean
     return false
 end
 
+--- Words that say something is missing or impossible
+const LIMITATION_WORDS: { [string]: true? } = {
+    ["can't"] = true,
+    cannot = true,
+    ["couldn't"] = true,
+    ["doesn't"] = true,
+    ["don't"] = true,
+    ["isn't"] = true,
+    impossible = true,
+    lack = true,
+    lacks = true,
+    missing = true,
+    never = true,
+    no = true,
+    none = true,
+    ["not"] = true,
+    nothing = true,
+    unless = true,
+    without = true,
+}
+
+--- Whether `sentence` opens by offering a code name: "Use `internal` to ..." or "We add `internal` for ..."
+const function offers_code(sentence: string): boolean
+    const found = sentences.lowercase_words(sentence)
+    const verb = if found[1] is "we" | "luwu" then 2 else 1
+    return found[verb] is "use" | "add" | "adds" | "introduce" | "introduces" and found[verb + 1] == "code"
+end
+
+--- Whether `text` says what two or more code names do, one of them "only", and names no limitation
+const function only_compares(text: string): boolean
+    const found = sentences.lowercase_words(text)
+    local names, has_only = 0, false
+    for _, word in found do
+        return false if LIMITATION_WORDS[word]
+        names += if word == "code" then 1 else 0
+        has_only = has_only or word == "only"
+    end
+    return names >= 2 and has_only
+end
+
+--[=[
+    Whether `text` offers a feature right after comparing older ones, and leaves the reader to work out what they can't do.
+    The comparison is in the sentence before the offer or in the two before it.
+]=]
+const function implies_limitation(text: string): boolean
+    const all = sentences.split(text)
+    for
+        index, sentence in all
+        when index > 1
+        when offers_code(sentence)
+    do
+        const before = table.concat(all, " ", math.max(1, index - 2), index - 1)
+        return true if only_compares(before)
+    end
+    return false
+end
+
 --- Prepositions and words like "too" that finish off a thin sentence about what something "takes"
 const AFTER_TAKE: { [string]: true? } = {
     after = true,
@@ -1026,6 +1083,16 @@ const STRUCTURE_RULES: { Rule } = {
             .. "`[Health]` to open the trait or `[math.max]` to open the library docs\"",
         example = "`[Health]` jumps to the trait and `[math.max]` links to the library docs.",
         breaks = pairs_code_examples,
+    },
+    Rule {
+        name = "implied-limitation",
+        instruction = "compares older features and never says what's wrong with them: start with what the reader can't do "
+            .. "today, then give the feature, as in \"Today, two classes can't share a member without making it `public`. "
+            .. "Use `internal` to ...\"",
+        example = "A `public` member can be used by all code, and a `private` one only by code inside the declaration. "
+            .. "Use `internal` to share a member with the whole module.",
+        breaks = implies_limitation,
+        reads = "Text",
     },
     Rule {
         name = "oxford-comma",
