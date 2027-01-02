@@ -449,6 +449,7 @@ for _, text in {
     "The loader only reads `first`. Use `second` to read the rest.",
     "Write a list after `internal` to share the member only with the code inside those declarations. The class has to be in the list too if its code uses the member. Use `Self` for that:",
     "Write `first` to share the member only with `second`. Use `third` for the rest.",
+    "`class.implements(Cat, Named)` returns `false` because only the objects of `Cat` have the field `name`. Use `table.find(class.traits(Cat), Named)` to check what the objects implement.",
 } do
     assert(not flags(text, "Note")["implied-limitation"], `flagged: {text}`)
 end

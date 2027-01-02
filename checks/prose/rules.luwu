@@ -523,8 +523,9 @@ const function pairs_code_examples(sentence: string): boolean
     return false
 end
 
---- Words that say something is missing or impossible
+--- Words that say something is missing or impossible, or give the reason for a result
 const LIMITATION_WORDS: { [string]: true? } = {
+    because = true,
     ["can't"] = true,
     cannot = true,
     ["couldn't"] = true,
